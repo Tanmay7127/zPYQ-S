@@ -1,0 +1,681 @@
+"""Tk desktop workspace. All scanning and file operations are local."""
+from __future__ import annotations
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+from .engine import FIELDS, UNKNOWN, extract_pdf, parse_syllabus, tesseract_path, build_analysis
+from .store import Catalog
+from .exports import inventory, analysis_workbook, merge_pdfs
+
+BG="#eef2f6"; WHITE="#ffffff"; INK="#183247"; MUTED="#617487"; NAV="#142b40"; ACCENT="#117c79"
+
+def open_path(path):
+    p=Path(path)
+    if not p.exists(): raise FileNotFoundError(path)
+    if sys.platform.startswith("win"): os.startfile(str(p))
+    elif sys.platform=="darwin": subprocess.Popen(["open",str(p)])
+    else: subprocess.Popen(["xdg-open",str(p)])
+
+def table(parent, specs, height=12, selectmode="extended"):
+    frame=ttk.Frame(parent,style="White.TFrame")
+    tree=ttk.Treeview(frame,columns=[x[0] for x in specs],show="headings",height=height,selectmode=selectmode)
+    scroll=ttk.Scrollbar(frame,orient="vertical",command=tree.yview)
+    horizontal=ttk.Scrollbar(frame,orient="horizontal",command=tree.xview)
+    tree.configure(yscrollcommand=scroll.set,xscrollcommand=horizontal.set)
+    tree.grid(row=0,column=0,sticky="nsew"); scroll.grid(row=0,column=1,sticky="ns"); horizontal.grid(row=1,column=0,sticky="ew")
+    frame.grid_columnconfigure(0,weight=1); frame.grid_rowconfigure(0,weight=1)
+    for name,label,width in specs:
+        tree.heading(name,text=label,command=lambda n=name: sort_column(tree,n,False))
+        tree.column(name,width=width,minwidth=45,stretch=False)
+    for tag,color in [("review","#fff2dd"),("duplicate","#e8f0fb"),("error","#fbe7e7"),("moved","#e6f4ee"),("missing","#efefef")]:
+        tree.tag_configure(tag,background=color)
+    return frame,tree
+
+def sort_column(tree,col,rev):
+    def value(i):
+        s=tree.set(i,col)
+        try: return (0,float(s.rstrip("%")))
+        except ValueError: return (1,s.casefold())
+    for idx,i in enumerate(sorted(tree.get_children(""),key=value,reverse=rev)): tree.move(i,"",idx)
+    tree.heading(col,command=lambda:sort_column(tree,col,not rev))
+
+def text_box(parent,height=7):
+    frm=ttk.Frame(parent,style="White.TFrame")
+    t=tk.Text(frm,height=height,wrap="word",font=("Segoe UI",10),bg=WHITE,fg=INK,relief="flat",padx=10,pady=8)
+    s=ttk.Scrollbar(frm,command=t.yview); t.configure(yscrollcommand=s.set)
+    t.pack(side="left",fill="both",expand=True); s.pack(side="right",fill="y")
+    return frm,t
+
+def put_text(widget,value):
+    widget.config(state="normal"); widget.delete("1.0","end"); widget.insert("1.0",value); widget.config(state="disabled")
+
+class VaultApp:
+    def __init__(self,root,db=None):
+        self.root=root; self.catalog=Catalog(db)
+        self.root.title("PYQ Vault — Question paper workspace")
+        self.root.geometry("1300x820"); self.root.minsize(1100,700)
+        self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.close)
+        self.busy=False; self.cancel_event=threading.Event(); self.events=queue.Queue()
+        self.roots=[]; self.rows={}; self.analysis=None; self.current=""; self.task_done=None
+        self.style()
+        self.destination=tk.StringVar(value=self.catalog.setting("destination"))
+        self.ocr=tk.BooleanVar(value=self.catalog.setting("ocr","1")=="1")
+        self.language=tk.StringVar(value=self.catalog.setting("language","eng"))
+        self.tesseract=tk.StringVar(value=self.catalog.setting("tesseract",tesseract_path()))
+        self.status=tk.StringVar(value="Ready")
+        self.build()
+        self.root.after(100,self.poll)
+        self.show("scan")
+
+    def style(self):
+        s=ttk.Style(self.root); s.theme_use("clam")
+        s.configure(".",font=("Segoe UI",10),background=BG,foreground=INK)
+        s.configure("TFrame",background=BG); s.configure("White.TFrame",background=WHITE)
+        s.configure("TLabel",background=BG,foreground=INK)
+        s.configure("White.TLabel",background=WHITE,foreground=INK)
+        s.configure("Muted.TLabel",foreground=MUTED)
+        s.configure("Title.TLabel",font=("Segoe UI",22,"bold"),foreground=INK)
+        s.configure("Lead.TLabel",font=("Segoe UI",10),foreground=MUTED)
+        s.configure("Section.TLabel",font=("Segoe UI",12,"bold"))
+        s.configure("Stat.TLabel",font=("Segoe UI",21,"bold"),background=WHITE,foreground=INK)
+        s.configure("TButton",padding=(11,7),background="#e1e8ee",foreground=INK,borderwidth=0)
+        s.map("TButton",background=[("active","#d0dce5"),("disabled","#e6e9ec")])
+        s.configure("Accent.TButton",background=ACCENT,foreground=WHITE,font=("Segoe UI",10,"bold"))
+        s.map("Accent.TButton",background=[("active","#096c68"),("disabled","#9bb9b8")],foreground=[("disabled","#ecf5f5")])
+        s.configure("Treeview",rowheight=30,background=WHITE,fieldbackground=WHITE,foreground=INK,borderwidth=0)
+        s.configure("Treeview.Heading",background="#dce5ed",foreground=INK,font=("Segoe UI",9,"bold"),padding=7,relief="flat")
+        s.map("Treeview",background=[("selected","#1a706e")],foreground=[("selected",WHITE)])
+        s.configure("TNotebook",background=BG,borderwidth=0); s.configure("TNotebook.Tab",padding=(12,8))
+        s.configure("TEntry",padding=6,fieldbackground=WHITE)
+        s.configure("TCombobox",padding=5,fieldbackground=WHITE)
+
+    def button(self,par,text,fn,accent=False,**pack):
+        b=ttk.Button(par,text=text,command=fn,style="Accent.TButton" if accent else "TButton")
+        b.pack(**pack); return b
+
+    def build(self):
+        outer=ttk.Frame(self.root); outer.pack(fill="both",expand=True)
+        sidebar=tk.Frame(outer,bg=NAV,width=205); sidebar.pack(side="left",fill="y"); sidebar.pack_propagate(False)
+        tk.Label(sidebar,text="PYQ VAULT",bg=NAV,fg=WHITE,font=("Segoe UI",20,"bold"),anchor="w").pack(fill="x",padx=18,pady=(27,2))
+        tk.Label(sidebar,text="Question paper workspace",bg=NAV,fg="#aebfce",font=("Segoe UI",9),anchor="w").pack(fill="x",padx=19,pady=(0,27))
+        self.nav={}
+        for k,t in [("scan","Scan folders"),("papers","Paper library"),("profiles","Syllabus profiles"),("analysis","PYQ analysis"),("history","Move history")]:
+            b=tk.Button(sidebar,text=t,anchor="w",font=("Segoe UI",11),bg=NAV,fg="#dbe6ed",activebackground="#25485e",activeforeground=WHITE,relief="flat",bd=0,padx=18,pady=13,command=lambda x=k:self.show(x))
+            b.pack(fill="x",padx=8,pady=3); self.nav[k]=b
+        tk.Label(sidebar,text="LOCAL STORAGE\nNo uploads or cloud AI",justify="left",bg=NAV,fg="#aebfce",font=("Segoe UI",9),anchor="w").pack(side="bottom",fill="x",padx=18,pady=22)
+        main=ttk.Frame(outer); main.pack(side="left",fill="both",expand=True)
+        self.content=ttk.Frame(main,padding=(23,18)); self.content.pack(fill="both",expand=True)
+        bottom=tk.Frame(main,bg="#dce5ed"); bottom.pack(fill="x",side="bottom")
+        self.progress=ttk.Progressbar(bottom,length=180,mode="determinate")
+        self.progress.pack(side="right",padx=10,pady=8)
+        self.cancel_button=ttk.Button(bottom,text="Cancel scan",command=lambda:self.cancel_event.set(),state="disabled"); self.cancel_button.pack(side="right",padx=5,pady=5)
+        tk.Label(bottom,textvariable=self.status,bg="#dce5ed",fg=INK,font=("Segoe UI",9),anchor="w",wraplength=650).pack(side="left",fill="x",expand=True,padx=12,pady=8)
+        self.views={}
+        for k,title,subtitle in [
+            ("scan","Scan folders","Find PDFs in multiple folders and review every proposed move."),
+            ("papers","Paper library","Search across PDF contents, verify metadata and organize selected papers."),
+            ("profiles","Syllabus profiles","Teach Vault your university and subject aliases; map questions to unit topics."),
+            ("analysis","PYQ analysis","Discover repeated questions and explicit marks by subject and syllabus unit."),
+            ("history","Move history","Review every move and safely undo completed batches.")
+        ]:
+            f=ttk.Frame(self.content)
+            ttk.Label(f,text=title,style="Title.TLabel").pack(anchor="w")
+            ttk.Label(f,text=subtitle,style="Lead.TLabel").pack(anchor="w",pady=(1,15))
+            self.views[k]=f
+        self.build_scan(); self.build_papers(); self.build_profiles(); self.build_analysis(); self.build_history()
+
+    def show(self,key):
+        if self.current: self.views[self.current].pack_forget(); self.nav[self.current].config(bg=NAV,fg="#dbe6ed")
+        self.current=key; self.nav[key].configure(bg="#285267",fg=WHITE)
+        self.views[key].pack(fill="both",expand=True)
+        if key=="papers": self.refresh_papers()
+        elif key=="profiles": self.refresh_profiles()
+        elif key=="history": self.refresh_history()
+        elif key=="scan": self.refresh_stats()
+
+    def guard(self):
+        if self.busy:
+            messagebox.showinfo("Vault is working","Wait for the current operation to finish.",parent=self.root)
+            return False
+        return True
+
+    def error(self,e): messagebox.showerror("PYQ Vault",str(e),parent=self.root)
+    def task(self,title,work,done,cancellable=False):
+        if not self.guard(): return
+        self.busy=True; self.cancel_event.clear(); self.task_done=done
+        self.cancel_button.configure(state="normal" if cancellable else "disabled")
+        self.progress.configure(value=0,maximum=100); self.status.set(title)
+        def report(i,n,s): self.events.put(("progress",(i,n,s)))
+        def run():
+            try: self.events.put(("done",work(report)))
+            except Exception as e: self.events.put(("error",str(e)))
+        threading.Thread(target=run,daemon=True).start()
+    def poll(self):
+        try:
+            while True:
+                kind,payload=self.events.get_nowait()
+                if kind=="progress":
+                    i,n,s=payload; self.progress.configure(maximum=max(1,n),value=i)
+                    self.status.set(f"{i}/{n}  •  {str(s)[-110:]}")
+                else:
+                    self.busy=False; self.cancel_button.configure(state="disabled"); self.progress.configure(value=0)
+                    self.status.set("Ready")
+                    if kind=="error": self.error(payload)
+                    else:
+                        try: self.task_done(payload)
+                        except Exception as e: self.error(e)
+        except queue.Empty: pass
+        self.root.after(100,self.poll)
+    def close(self):
+        if self.busy:
+            messagebox.showinfo("Operation in progress","Allow it to finish before closing. Scans can be cancelled.",parent=self.root); return
+        self.root.destroy()
+
+    # Scan workspace
+    def build_scan(self):
+        f=self.views["scan"]
+        stats=ttk.Frame(f); stats.pack(fill="x",pady=(0,14))
+        self.stats={}
+        for label in ("Indexed PDFs","Needs review","Duplicate candidates","Organized"):
+            card=ttk.Frame(stats,style="White.TFrame",padding=14); card.pack(side="left",fill="x",expand=True,padx=(0,8))
+            v=tk.StringVar(value="0"); self.stats[label]=v
+            ttk.Label(card,textvariable=v,style="Stat.TLabel").pack(anchor="w")
+            ttk.Label(card,text=label,style="White.TLabel").pack(anchor="w")
+        src=ttk.Frame(f,style="White.TFrame",padding=14); src.pack(fill="both",expand=True,pady=(0,12))
+        r=ttk.Frame(src,style="White.TFrame"); r.pack(fill="x")
+        ttk.Label(r,text="Input folders",style="White.TLabel",font=("Segoe UI",12,"bold")).pack(side="left")
+        self.button(r,"Add folder",self.add_root,True,side="right",padx=3)
+        self.button(r,"Remove",self.remove_root,side="right",padx=3)
+        frm,self.rootlist=table(src,[("folder","Folder (subfolders scanned recursively)",780)],height=4)
+        frm.pack(fill="both",expand=True,pady=(8,2))
+        dst=ttk.Frame(f,style="White.TFrame",padding=14); dst.pack(fill="x",pady=(0,12))
+        ttk.Label(dst,text="Destination library",style="White.TLabel",font=("Segoe UI",12,"bold")).pack(anchor="w",pady=(0,7))
+        line=ttk.Frame(dst,style="White.TFrame"); line.pack(fill="x")
+        ttk.Entry(line,textvariable=self.destination).pack(side="left",fill="x",expand=True,padx=(0,8))
+        self.button(line,"Browse",self.choose_dest,side="right")
+        ttk.Label(dst,text="Institution  /  Program  /  Semester  /  Subject  /  Code – Subject – Year – Session – Exam.pdf",style="White.TLabel",wraplength=820).pack(anchor="w",pady=(6,0))
+        panel=ttk.Frame(f,style="White.TFrame",padding=14); panel.pack(fill="x",pady=(0,12))
+        r=ttk.Frame(panel,style="White.TFrame"); r.pack(fill="x")
+        ttk.Checkbutton(r,text="OCR image-only / sparse-text pages",variable=self.ocr).pack(side="left")
+        ttk.Label(r,text="OCR language:",style="White.TLabel").pack(side="left",padx=(20,5))
+        ttk.Entry(r,textvariable=self.language,width=13).pack(side="left")
+        r=ttk.Frame(panel,style="White.TFrame"); r.pack(fill="x",pady=(8,0))
+        ttk.Label(r,text="Tesseract executable:",style="White.TLabel").pack(side="left",padx=(0,6))
+        ttk.Entry(r,textvariable=self.tesseract).pack(side="left",fill="x",expand=True)
+        self.button(r,"Locate",self.choose_tesseract,side="right",padx=(6,0))
+        ttk.Label(panel,text="Optional OCR engine. Digital PDFs can be scanned without Tesseract.",style="White.TLabel").pack(anchor="w",pady=(7,0))
+        r=ttk.Frame(f); r.pack(fill="x")
+        self.button(r,"Scan PDFs",self.scan,True,side="left")
+        self.button(r,"Open catalog",lambda:self.show("papers"),side="left",padx=8)
+        self.button(r,"Open data folder",lambda:self.safe_open(self.catalog.db.parent),side="right")
+    def refresh_stats(self):
+        papers=self.catalog.all()
+        vals=[len(papers),sum(not self.catalog.ready(p) for p in papers),sum(bool(p["duplicate"]) for p in papers),sum(bool(p["moved"]) for p in papers)]
+        for v,n in zip(self.stats.values(),vals): v.set(str(n))
+    def add_root(self):
+        if not self.guard(): return
+        p=filedialog.askdirectory(parent=self.root,title="Select input folder")
+        if p and p not in self.roots:
+            self.roots.append(p); self.rootlist.insert("","end",values=(p,))
+    def remove_root(self):
+        for i in self.rootlist.selection():
+            p=self.rootlist.item(i,"values")[0]
+            self.roots.remove(p); self.rootlist.delete(i)
+    def choose_dest(self):
+        p=filedialog.askdirectory(parent=self.root,title="Choose destination library")
+        if p: self.destination.set(p); self.catalog.set_setting("destination",p)
+    def choose_tesseract(self):
+        p=filedialog.askopenfilename(parent=self.root,title="Choose Tesseract executable")
+        if p: self.tesseract.set(p)
+    def scan(self):
+        if not self.guard(): return
+        if not self.roots: return self.error("Add at least one input folder.")
+        roots=self.roots[:]; dest=self.destination.get().strip()
+        if dest and any(Path(x).resolve().is_relative_to(Path(dest).resolve()) for x in roots):
+            return self.error("Choose a destination separate from input folders. It may be a subfolder of an input (it will be excluded), but inputs cannot be within it.")
+        ocr,lang,exe=self.ocr.get(),self.language.get().strip() or "eng",self.tesseract.get().strip()
+        if ocr and not (exe or tesseract_path()):
+            if not messagebox.askyesno("OCR unavailable","Tesseract was not found. Scan digital PDFs without OCR?",parent=self.root): return
+            ocr=False
+        for k,v in [("destination",dest),("ocr",int(self.ocr.get())),("language",lang),("tesseract",exe)]: self.catalog.set_setting(k,v)
+        def done(r):
+            self.refresh_stats(); self.show("papers")
+            msg=f'Scanned {r["scanned"]} of {r["found"]} PDFs. {r["errors"]} read errors.\nNo PDF files were moved.'
+            if r["warnings"]: msg+="\n\nFolder warnings:\n"+"\n".join(r["warnings"][:12])
+            messagebox.showinfo("Scan complete",msg,parent=self.root)
+        self.task("Finding PDFs...",lambda report:self.catalog.scan(roots,dest or None,ocr,lang,exe or None,report,self.cancel_event.is_set),done,True)
+
+    # Catalog workspace
+    def build_papers(self):
+        f=self.views["papers"]
+        self.search=tk.StringVar(); self.status_filter=tk.StringVar(value="All")
+        self.subject_filter=tk.StringVar(value="All subjects"); self.sem_filter=tk.StringVar(value="All semesters")
+        line=ttk.Frame(f); line.pack(fill="x",pady=(0,8))
+        ttk.Label(line,text="Search").pack(side="left",padx=(0,6))
+        ttk.Entry(line,textvariable=self.search).pack(side="left",fill="x",expand=True,padx=(0,8))
+        self.subject_combo=ttk.Combobox(line,textvariable=self.subject_filter,state="readonly",width=22)
+        self.subject_combo.pack(side="left",padx=3)
+        self.sem_combo=ttk.Combobox(line,textvariable=self.sem_filter,state="readonly",width=14); self.sem_combo.pack(side="left",padx=3)
+        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=15,values=["All","Ready","Review","Duplicates","Organized","Read error","Missing"]).pack(side="left")
+        for var in (self.search,self.subject_filter,self.sem_filter,self.status_filter):
+            var.trace_add("write",lambda *x:self.render_papers() if self.current=="papers" else None)
+        r=ttk.Frame(f); r.pack(fill="x",pady=(0,8))
+        self.button(r,"Edit / verify",self.edit_selected,side="left")
+        self.button(r,"Open PDF",self.open_selected,side="left",padx=5)
+        self.button(r,"Select ready",self.select_ready,side="left")
+        self.button(r,"Move selected",self.move_selected,True,side="left",padx=6)
+        self.button(r,"Export inventory",self.export_inventory,side="right")
+        self.button(r,"Merge PDFs",self.merge_selected,side="right",padx=5)
+        specs=[("id","ID",50),("status","Status",100),("subject","Subject",183),("code","Code",77),("semester","Sem",60),("year","Year",69),("exam","Exam",110),("confidence","Score",65),("duplicate","Duplicates",135),("file","File",270),("institution","Institution",180),("program","Program",150)]
+        frm,self.papertree=table(f,specs,height=12); frm.pack(fill="both",expand=True)
+        self.papertree.bind("<<TreeviewSelect>>",lambda e:self.selected_details())
+        self.papertree.bind("<Double-1>",lambda e:self.edit_selected())
+        self.paper_count=tk.StringVar(); ttk.Label(f,textvariable=self.paper_count,style="Muted.TLabel").pack(anchor="w",pady=(5,6))
+        bottom=ttk.Frame(f,style="White.TFrame",padding=8); bottom.pack(fill="both")
+        ttk.Label(bottom,text="Selected paper details and extracted text",style="White.TLabel",font=("Segoe UI",11,"bold")).pack(anchor="w",padx=7)
+        preview,self.details=text_box(bottom,height=9); preview.pack(fill="both",expand=True); self.details.config(state="disabled")
+        r=ttk.Frame(f); r.pack(fill="x",pady=(8,0))
+        self.button(r,"Bulk edit",self.bulk_edit,side="left")
+        self.button(r,"Reclassify unverified",self.reclassify,side="left",padx=6)
+        self.button(r,"Remove missing records",self.remove_missing,side="left",padx=6)
+        self.button(r,"Analyze selected / visible",self.analyze_from_papers,side="right")
+    def paper_status(self,p):
+        if not Path(p["path"]).is_file(): return "Missing"
+        if p["error"]: return "Read error"
+        if p["moved"]: return "Organized"
+        return "Ready" if self.catalog.ready(p) else "Review"
+    def refresh_papers(self):
+        self.rows={p["id"]:p for p in self.catalog.all()}
+        self.subject_combo.configure(values=["All subjects"]+sorted({p["subject"] for p in self.rows.values()}))
+        self.sem_combo.configure(values=["All semesters"]+sorted({p["semester"] for p in self.rows.values()},key=lambda x:(not x.isdigit(),int(x) if x.isdigit() else x)))
+        self.render_papers()
+    def render_papers(self):
+        if not hasattr(self,"papertree"): return
+        selection=set(self.papertree.selection())
+        self.papertree.delete(*self.papertree.get_children())
+        query=self.search.get().casefold().strip(); sub=self.subject_filter.get(); sem=self.sem_filter.get(); status=self.status_filter.get()
+        for id,p in self.rows.items():
+            if sub!="All subjects" and p["subject"]!=sub: continue
+            if sem!="All semesters" and p["semester"]!=sem: continue
+            s=self.paper_status(p)
+            if status=="Duplicates" and not p["duplicate"]: continue
+            if status not in ("All","Duplicates") and s!=status: continue
+            if query:
+                haystack=" ".join(str(v) for v in p.values()).casefold()
+                if not all(term in haystack for term in query.split()): continue
+            tag={"Missing":"missing","Read error":"error","Organized":"moved","Review":"review"}.get(s,"duplicate" if p["duplicate"] else "")
+            self.papertree.insert("","end",iid=str(id),values=(id,s,p["subject"],p["code"],p["semester"],p["year"],p["exam"],p["confidence"],p["duplicate"] or "—",Path(p["path"]).name,p["institution"],p["program"]),tags=(tag,))
+        self.papertree.selection_set([i for i in selection if self.papertree.exists(i)])
+        self.paper_count.set(f'{len(self.papertree.get_children())} visible  •  {len(self.rows)} total  •  Ctrl/Shift-click to select multiple PDFs')
+        self.selected_details()
+    def selected_ids(self):
+        chosen=set(self.papertree.selection())
+        return [int(i) for i in self.papertree.get_children() if i in chosen]
+    def selected_details(self):
+        ids=self.selected_ids()
+        if not ids: return put_text(self.details,"Choose a paper to inspect extracted text and metadata.")
+        p=self.rows[ids[0]]
+        data=f'#{p["id"]}  |  {p["path"]}\n'+"  •  ".join(f"{k.title()}: {p[k]}" for k in FIELDS)
+        data+=f'\n{p["pages"]} pages  •  OCR: {"yes" if p["ocr"] else "no"}  •  verified: {"yes" if p["confirmed"] else "no"}'
+        if p["duplicate"]: data+="\nDuplicate candidates: "+p["duplicate"]
+        if p["notes"]: data+="\nReview: "+p["notes"]
+        if p["error"]: data+="\nRead error: "+p["error"]
+        data+="\n\n"+p["text"][:50000]
+        if len(p["text"])>50000: data+="\n[Preview limited; entire extracted text remains searchable.]"
+        put_text(self.details,data)
+    def safe_open(self,path):
+        try: open_path(path)
+        except Exception as e: self.error(e)
+    def open_selected(self):
+        ids=self.selected_ids()
+        if ids: self.safe_open(self.rows[ids[0]]["path"])
+        else: self.error("Select a PDF.")
+    def edit_selected(self):
+        if not self.guard(): return
+        ids=self.selected_ids()
+        if len(ids)!=1: return self.error("Select exactly one PDF to edit.")
+        p=self.rows[ids[0]]
+        dlg=tk.Toplevel(self.root); dlg.title(f"Verify paper #{p['id']}"); dlg.geometry("700x690"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=18); box.pack(fill="both",expand=True)
+        ttk.Label(box,text=Path(p["path"]).name,style="Section.TLabel",wraplength=640).pack(anchor="w",pady=(0,10))
+        form=ttk.Frame(box); form.pack(fill="x"); form.columnconfigure(1,weight=1); values={}
+        for i,k in enumerate(FIELDS):
+            ttk.Label(form,text=k.title()).grid(row=i,column=0,sticky="w",pady=3,padx=(0,8))
+            v=tk.StringVar(value=p[k]); values[k]=v
+            ttk.Entry(form,textvariable=v).grid(row=i,column=1,sticky="ew",pady=3)
+        ttk.Label(box,text="Review the document before checking verification. Unknown fields are allowed.",wraplength=630).pack(anchor="w",pady=8)
+        confirmed=tk.BooleanVar(value=bool(p["confirmed"]))
+        ttk.Checkbutton(box,text="I verified this document and approve its metadata",variable=confirmed).pack(anchor="w")
+        frm,t=text_box(box,height=10); frm.pack(fill="both",expand=True,pady=7); put_text(t,p["notes"]+"\n"+p["text"][:20000])
+        rr=ttk.Frame(box); rr.pack(fill="x")
+        def save():
+            self.catalog.edit(p["id"],{k:v.get() for k,v in values.items()},confirmed.get())
+            dlg.destroy(); self.refresh_papers()
+        self.button(rr,"Save metadata",save,True,side="right")
+        self.button(rr,"Open PDF",lambda:self.safe_open(p["path"]),side="left")
+    def bulk_edit(self):
+        if not self.guard(): return
+        ids=self.selected_ids()
+        if len(ids)<2: return self.error("Select at least two papers for bulk editing.")
+        dlg=tk.Toplevel(self.root); dlg.title(f"Bulk edit {len(ids)} papers"); dlg.geometry("660x530"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=18); box.pack(fill="both",expand=True)
+        ttk.Label(box,text=f"Edit metadata for {len(ids)} selected papers",style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box,text="Blank fields keep each paper's existing value. Enter Unknown to clear a field. This does not move files.",wraplength=600).pack(anchor="w",pady=8)
+        form=ttk.Frame(box); form.pack(fill="both",expand=True); form.columnconfigure(1,weight=1); values={}
+        for i,k in enumerate(FIELDS):
+            ttk.Label(form,text=k.title()).grid(row=i,column=0,sticky="w",padx=(0,8),pady=2)
+            v=tk.StringVar(); values[k]=v
+            ttk.Entry(form,textvariable=v).grid(row=i,column=1,sticky="ew",pady=2)
+        confirmed=tk.BooleanVar(value=False)
+        ttk.Checkbutton(box,text="I verified all selected papers",variable=confirmed).pack(anchor="w",pady=6)
+        def save():
+            self.catalog.bulk_edit(ids,{k:v.get() for k,v in values.items()},confirmed.get())
+            dlg.destroy(); self.refresh_papers()
+        self.button(box,"Apply changes",save,True,side="right",pady=8)
+    def select_ready(self):
+        ids=[i for i in self.papertree.get_children() if self.paper_status(self.rows[int(i)])=="Ready" and not self.rows[int(i)]["duplicate"]]
+        self.papertree.selection_set(ids)
+    def move_selected(self):
+        if not self.guard(): return
+        ids=self.selected_ids()
+        if not ids: return self.error("Select papers to move. Use Select ready to exclude duplicate candidates.")
+        if not self.destination.get().strip():
+            self.choose_dest()
+            if not self.destination.get().strip(): return
+        try:
+            dest=self.destination.get().strip(); plan=self.catalog.plan(ids,dest); self.catalog.set_setting("destination",dest)
+        except Exception as e: return self.error(e)
+        if not plan: return self.error("No files need to move.")
+        dlg=tk.Toplevel(self.root); dlg.title("Review proposed moves"); dlg.geometry("850x530"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=16); box.pack(fill="both",expand=True)
+        dups=sum(bool(p["duplicate"]) for p,_ in plan)
+        ttk.Label(box,text=f'Review {len(plan)} moves · {dups} duplicate candidates',style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box,text="Original locations will be removed only after verification. Duplicate files are retained as separate PDFs. Existing files will never be overwritten.",wraplength=790).pack(anchor="w",pady=8)
+        frm,t=text_box(box); frm.pack(fill="both",expand=True); put_text(t,"\n\n".join(f'#{p["id"]} {p["path"]}\n  → {target}'+(f'\n  {p["duplicate"]}' if p["duplicate"] else "") for p,target in plan))
+        rr=ttk.Frame(box); rr.pack(fill="x",pady=(10,0))
+        def yes():
+            dlg.destroy()
+            self.task("Moving PDFs...",lambda report:self.catalog.move(plan,report),self.move_done)
+        self.button(rr,"Cancel",dlg.destroy,side="right",padx=6)
+        self.button(rr,"Confirm move",yes,True,side="right")
+    def move_done(self,result):
+        count,failures=result; self.refresh_papers(); self.refresh_stats(); self.refresh_history()
+        msg=f"{count} PDFs moved successfully. Use Move history to undo a completed batch."
+        if failures: msg+="\n\nNot completed:\n"+"\n".join(failures[:20])
+        messagebox.showinfo("Move result",msg,parent=self.root)
+    def export_inventory(self):
+        if not self.guard(): return
+        papers=[self.rows[int(i)] for i in self.papertree.get_children()]
+        if not papers: return self.error("No visible papers to export.")
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=".xlsx",filetypes=[("Excel workbook","*.xlsx")],initialfile="PYQ_Inventory.xlsx")
+        if path: self.task("Exporting inventory...",lambda report:inventory(path,papers),lambda _:messagebox.showinfo("Exported",path,parent=self.root))
+    def merge_selected(self):
+        if not self.guard(): return
+        ids=self.selected_ids()
+        if len(ids)<2: return self.error("Select two or more PDFs to merge. They are merged in the displayed table order.")
+        paths=[self.rows[i]["path"] for i in ids]
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=".pdf",filetypes=[("PDF","*.pdf")],initialfile="Merged_PYQs.pdf")
+        if path:
+            if not messagebox.askyesno("Merge PDFs","Merge in current table order?\n\n"+"\n".join(Path(p).name for p in paths[:12]),parent=self.root): return
+            self.task("Merging PDFs...",lambda report:merge_pdfs(paths,path),lambda _:messagebox.showinfo("Merged",path,parent=self.root))
+    def reclassify(self):
+        if not self.guard(): return
+        self.task("Matching profiles...",lambda report:self.catalog.resuggest(),lambda n:(self.refresh_papers(),messagebox.showinfo("Updated",f"{n} unverified records reclassified.",parent=self.root)))
+    def remove_missing(self):
+        if not self.guard(): return
+        if messagebox.askyesno("Clean catalog","Remove missing-file records without move history? This does not delete PDFs.",parent=self.root):
+            n=self.catalog.remove_missing(); self.refresh_papers(); messagebox.showinfo("Catalog cleaned",f"{n} records removed.",parent=self.root)
+
+    # Syllabus profile workspace
+    def build_profiles(self):
+        f=self.views["profiles"]
+        line=ttk.Frame(f); line.pack(fill="x",pady=(0,8))
+        self.button(line,"New profile",lambda:self.profile_dialog(),True,side="left")
+        self.button(line,"Edit profile",self.edit_profile,side="left",padx=5)
+        self.button(line,"Delete profile",self.delete_profile,side="left")
+        self.button(line,"Export JSON",self.export_profiles,side="right")
+        self.button(line,"Import JSON",self.import_profiles,side="right",padx=5)
+        frm,self.profiletree=table(f,[("subject","Subject",240),("code","Code",95),("semester","Semester",90),("institution","Institution",210),("program","Program",150),("aliases","Aliases",160),("units","Units",65)],height=13,selectmode="browse")
+        frm.pack(fill="both",expand=True)
+        self.profiletree.bind("<Double-1>",lambda e:self.edit_profile())
+        self.profiletree.bind("<<TreeviewSelect>>",lambda e:self.profile_details())
+        panel=ttk.Frame(f,style="White.TFrame",padding=12); panel.pack(fill="both",pady=10)
+        ttk.Label(panel,text="Selected profile and unit topics",style="White.TLabel",font=("Segoe UI",12,"bold")).pack(anchor="w")
+        frm,self.profiletext=text_box(panel,10); frm.pack(fill="both",expand=True,pady=(5,0)); self.profiletext.config(state="disabled")
+        ttk.Label(f,text="Profiles are optional. Explicit paper headers and filename hints are used first; add aliases for abbreviations, local formats and unit-level analysis.",wraplength=870,style="Muted.TLabel").pack(anchor="w")
+    def refresh_profiles(self):
+        self.profiles={p["id"]:p for p in self.catalog.profiles()}
+        self.profiletree.delete(*self.profiletree.get_children())
+        for id,p in self.profiles.items():
+            self.profiletree.insert("","end",iid=str(id),values=(p["subject"],p.get("code",""),p.get("semester",""),p.get("institution",""),p.get("program",""),", ".join(p.get("aliases",[])),len(p.get("units",{}))))
+        self.profile_details()
+    def profile_details(self):
+        ids=self.profiletree.selection()
+        if not ids: return put_text(self.profiletext,"Select a profile, or create one to improve classification and unit mapping.")
+        p=self.profiles[int(ids[0])]
+        put_text(self.profiletext,"\n".join(f"{u}: "+ "; ".join(k) for u,k in p.get("units",{}).items()) or "No unit topics yet.")
+    def profile_dialog(self,p=None):
+        if not self.guard(): return
+        p=p or {}
+        dlg=tk.Toplevel(self.root); dlg.title("Syllabus profile"); dlg.geometry("720x680"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=17); box.pack(fill="both",expand=True)
+        ttk.Label(box,text="Subject and syllabus mapping",style="Section.TLabel").pack(anchor="w",pady=(0,6))
+        form=ttk.Frame(box); form.pack(fill="x"); form.columnconfigure(1,weight=1); values={}
+        for i,k in enumerate(("subject","code","semester","institution","program","aliases")):
+            label=k.capitalize() + (" (comma separated)" if k=="aliases" else "")
+            ttk.Label(form,text=label).grid(row=i,column=0,sticky="w",padx=(0,8),pady=3)
+            v=tk.StringVar(value=", ".join(p.get(k,[])) if k=="aliases" else p.get(k,"")); values[k]=v
+            ttk.Entry(form,textvariable=v).grid(row=i,column=1,sticky="ew",pady=3)
+        ttk.Label(box,text="Unit topics: one unit per line; separate topics with semicolons.",wraplength=660).pack(anchor="w",pady=(12,3))
+        ttk.Label(box,text="Example: Unit 1: transactions; atomicity; consistency; isolation",style="Muted.TLabel",wraplength=660).pack(anchor="w",pady=(0,5))
+        frm,t=text_box(box,12); frm.pack(fill="both",expand=True)
+        t.insert("1.0","\n".join(f"{u}: "+"; ".join(k) for u,k in p.get("units",{}).items()))
+        r=ttk.Frame(box); r.pack(fill="x",pady=10)
+        note=tk.StringVar(value="Imported PDF headings are a draft; edit topics before saving.")
+        ttk.Label(box,textvariable=note,wraplength=660,style="Muted.TLabel").pack(anchor="w")
+        def import_pdf():
+            if not self.guard(): return
+            path=filedialog.askopenfilename(parent=dlg,filetypes=[("PDF","*.pdf")])
+            if not path: return
+            if t.get("1.0","end").strip() and not messagebox.askyesno("Replace unit draft","Replace the existing unit-topic text with extracted syllabus units?",parent=dlg): return
+            ocr,lang,exe=self.ocr.get(),self.language.get() or "eng",self.tesseract.get() or None
+            def done(res):
+                if not dlg.winfo_exists(): return
+                units,warnings=res
+                if not units:
+                    messagebox.showwarning("No explicit units found","Add units manually. PDF may use nonstandard headings or scanned images.",parent=dlg); return
+                t.delete("1.0","end"); t.insert("1.0","\n".join(f"{u}: "+"; ".join(k) for u,k in units.items()))
+                note.set(f"Found {len(units)} unit headings. Review extracted draft. "+" ".join(warnings[:2]))
+            def work(report):
+                text,_,_,warn=extract_pdf(path,ocr,lang,exe)
+                return parse_syllabus(text),warn
+            self.task("Reading syllabus PDF...",work,done)
+        def save():
+            if not self.guard(): return
+            try:
+                obj={k:v.get().strip() for k,v in values.items() if k!="aliases"}
+                obj["aliases"]=[a.strip() for a in values["aliases"].get().split(",") if a.strip()]
+                units={}
+                for l in t.get("1.0","end").splitlines():
+                    if not l.strip(): continue
+                    if ":" not in l: raise ValueError("Each unit line needs a colon after its name.")
+                    name,topics=l.split(":",1)
+                    if not name.strip(): raise ValueError("Enter a unit name before ':'.")
+                    units[name.strip()]=[a.strip() for a in topics.split(";") if a.strip()]
+                obj["units"]=units
+                if p.get("id"): obj["id"]=p["id"]
+                self.catalog.save_profile(obj)
+                dlg.destroy(); self.refresh_profiles()
+            except Exception as e: messagebox.showerror("Profile",str(e),parent=dlg)
+        self.button(r,"Import units from PDF",import_pdf,side="left")
+        self.button(r,"Save profile",save,True,side="right")
+    def edit_profile(self):
+        ids=self.profiletree.selection()
+        if ids: self.profile_dialog(self.profiles[int(ids[0])])
+        else: self.error("Select a profile.")
+    def delete_profile(self):
+        if not self.guard(): return
+        ids=self.profiletree.selection()
+        if ids and messagebox.askyesno("Delete profile","Delete this metadata profile? No papers are deleted.",parent=self.root):
+            self.catalog.delete_profile(int(ids[0])); self.refresh_profiles()
+    def export_profiles(self):
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=".json",filetypes=[("JSON","*.json")],initialfile="Syllabus_Profiles.json")
+        if path:
+            try:
+                data=[{k:v for k,v in p.items() if k!="id"} for p in self.catalog.profiles()]
+                Path(path).write_text(json.dumps(data,indent=2,ensure_ascii=False),encoding="utf-8")
+                messagebox.showinfo("Exported",path,parent=self.root)
+            except Exception as e: self.error(e)
+    def import_profiles(self):
+        if not self.guard(): return
+        path=filedialog.askopenfilename(parent=self.root,filetypes=[("JSON","*.json")])
+        if not path: return
+        count=0
+        try:
+            data=json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(data,list): raise ValueError("Expected a JSON list of profiles.")
+            for p in data:
+                if not isinstance(p,dict): raise ValueError("Each profile must be a JSON object.")
+                p=dict(p); p.pop("id",None); self.catalog.save_profile(p); count+=1
+            self.refresh_profiles()
+            messagebox.showinfo("Imported",f"Added {count} profiles. Reclassify unverified papers in the library.",parent=self.root)
+        except Exception as e:
+            self.refresh_profiles()
+            self.error(f"Imported {count} profiles before stopping: {e}")
+
+    # Analysis workspace
+    def build_analysis(self):
+        f=self.views["analysis"]
+        toolbar=ttk.Frame(f); toolbar.pack(fill="x",pady=(0,10))
+        self.threshold=tk.DoubleVar(value=.72)
+        ttk.Label(toolbar,text="Minimum lexical similarity").pack(side="left")
+        self.threshold_label=tk.StringVar(value="72%")
+        ttk.Scale(toolbar,from_=.50,to=.95,variable=self.threshold,length=130,command=lambda x:self.threshold_label.set(f"{float(x):.0%}")).pack(side="left",padx=8)
+        ttk.Label(toolbar,textvariable=self.threshold_label).pack(side="left",padx=(0,8))
+        self.button(toolbar,"Analyze all readable PYQs",self.analyze_all,True,side="left")
+        self.button(toolbar,"Export analysis",self.export_analysis,side="right")
+        self.summary=tk.StringVar(value="No analysis has been run yet.")
+        ttk.Label(f,textvariable=self.summary,style="Section.TLabel",wraplength=900).pack(anchor="w",pady=(0,8))
+        self.analysis_tabs=ttk.Notebook(f); self.analysis_tabs.pack(fill="both",expand=True)
+        repeated=ttk.Frame(self.analysis_tabs,padding=5); units=ttk.Frame(self.analysis_tabs,padding=5); questions=ttk.Frame(self.analysis_tabs,padding=5)
+        self.analysis_tabs.add(repeated,text="Repeated questions"); self.analysis_tabs.add(units,text="Unit & marks"); self.analysis_tabs.add(questions,text="Question index")
+        frm,self.repeattree=table(repeated,[("count","Distinct papers",115),("subject","Subject",190),("text","Representative question",600)],height=12,selectmode="browse"); frm.pack(fill="both",expand=True)
+        frm,self.unittree=table(units,[("subject","Subject",180),("unit","Unit",110),("questions","Questions",95),("marked","Marked",90),("marks","Explicit marks sum",150),("institution","Institution",190),("program","Program",125),("semester","Sem",65),("code","Code",90)],height=12,selectmode="browse"); frm.pack(fill="both",expand=True)
+        frm,self.qtree=table(questions,[("subject","Subject",150),("year","Year",60),("unit","Unit",100),("number","Q",50),("page","Page",60),("marks","Marks",60),("text","Question",560),("path","Source PDF",280)],height=12,selectmode="browse"); frm.pack(fill="both",expand=True)
+        self.repeattree.bind("<<TreeviewSelect>>",lambda e:self.repeat_detail())
+        self.qtree.bind("<<TreeviewSelect>>",lambda e:self.question_detail())
+        self.qtree.bind("<Double-1>",lambda e:self.open_analysis_question())
+        self.unittree.bind("<<TreeviewSelect>>",lambda e:self.unit_detail())
+        panel=ttk.Frame(f,style="White.TFrame",padding=9); panel.pack(fill="both",pady=(10,8))
+        ttk.Label(panel,text="Evidence / source details",style="White.TLabel",font=("Segoe UI",11,"bold")).pack(anchor="w")
+        frm,self.analysisdetail=text_box(panel,7); frm.pack(fill="both",expand=True)
+        put_text(self.analysisdetail,"Select a repeated question or question index row to see source PDFs.")
+        r=ttk.Frame(f); r.pack(fill="x")
+        self.button(r,"Open selected question PDF",self.open_analysis_question,side="left")
+        ttk.Label(r,text="Lexical matches and parsed marks are estimates. Alternatives can inflate totals.",style="Muted.TLabel",wraplength=560).pack(side="left",padx=10)
+    def analyze_from_papers(self):
+        ids=self.selected_ids() or [int(i) for i in self.papertree.get_children() if self.rows[int(i)]["paper_like"] or self.rows[int(i)]["confirmed"]]
+        self.show("analysis")
+        self.run_analysis([self.rows[i] for i in ids])
+    def analyze_all(self):
+        self.run_analysis([p for p in self.catalog.all() if p["paper_like"] or p["confirmed"]])
+    def run_analysis(self,papers):
+        if not self.guard(): return
+        # Count identical files once; process verified/selected readable papers only.
+        usable={}
+        for p in papers:
+            if p["text"] and not p["error"] and Path(p["path"]).is_file():
+                usable.setdefault(p["hash"],p)
+        if not usable: return self.error("No readable, indexed PDFs in this selection.")
+        profiles=self.catalog.profiles(); threshold=self.threshold.get()
+        def done(result):
+            self.analysis=result
+            for tree in (self.repeattree,self.unittree,self.qtree): tree.delete(*tree.get_children())
+            for i,c in enumerate(result["clusters"]): self.repeattree.insert("","end",iid=str(i),values=(c["count"],c["subject"],c["text"]))
+            for i,u in enumerate(result["units"]): self.unittree.insert("","end",iid=str(i),values=tuple(u[k] for k in ("subject","unit","questions","marked","marks","institution","program","semester","code")))
+            for i,q in enumerate(result["questions"]): self.qtree.insert("","end",iid=str(i),values=(q["subject"],q["year"],q["unit"],q["number"],q["page"],q["marks"] if q["marks"] is not None else "—",q["text"],q["path"]))
+            self.summary.set(f'{len(usable)} distinct PDFs  •  {len(result["questions"])} parsed questions  •  {len(result["clusters"])} repeat groups  •  {result["unknown_marks"]} unknown marks  •  {threshold:.0%} threshold')
+            put_text(self.analysisdetail,"Select a row to inspect evidence. Review extracted question boundaries and verify similarity, unit labels and marks against original PDFs.")
+        self.task("Analyzing questions...",lambda report:build_analysis(list(usable.values()),profiles,threshold),done)
+    def repeat_detail(self):
+        ids=self.repeattree.selection()
+        if self.analysis and ids:
+            c=self.analysis["clusters"][int(ids[0])]
+            put_text(self.analysisdetail,c["text"]+"\n\n"+"\n\n".join(f'{q["year"]} · Q{q["number"]} · page {q["page"]} · {q["unit"]}\n{q["text"]}\n{q["path"]}' for q in c["items"]))
+    def question_detail(self):
+        ids=self.qtree.selection()
+        if self.analysis and ids:
+            q=self.analysis["questions"][int(ids[0])]
+            put_text(self.analysisdetail,f'Q{q["number"]} · page {q["page"]} · {q["unit"]} · marks: {q["marks"] if q["marks"] is not None else "unknown"}\n{q["path"]}\n\n{q["text"]}')
+    def unit_detail(self):
+        ids=self.unittree.selection()
+        if self.analysis and ids:
+            u=self.analysis["units"][int(ids[0])]
+            put_text(self.analysisdetail,f'{u["institution"]} / {u["program"]} / Semester {u["semester"]}\n{u["subject"]}: {u["unit"]}\n{u["questions"]} parsed questions, {u["marked"]} with explicit marks, sum {u["marks"]}\n\nThese are counts across selected distinct PDFs, not exam weightage percentages. Unmarked questions are excluded from the sum.')
+    def open_analysis_question(self):
+        if not self.analysis: return self.error("Run analysis first.")
+        ids=self.qtree.selection()
+        if ids: self.safe_open(self.analysis["questions"][int(ids[0])]["path"])
+        else: self.error("Select a row in Question index.")
+    def export_analysis(self):
+        if not self.guard(): return
+        if not self.analysis: return self.error("Run analysis first.")
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=".xlsx",filetypes=[("Excel workbook","*.xlsx")],initialfile="PYQ_Analysis.xlsx")
+        if path: self.task("Exporting analysis...",lambda report:analysis_workbook(path,self.analysis),lambda _:messagebox.showinfo("Exported",path,parent=self.root))
+
+    # Move journal
+    def build_history(self):
+        f=self.views["history"]
+        line=ttk.Frame(f); line.pack(fill="x",pady=(0,10))
+        self.button(line,"Undo selected batch",self.undo_selected,True,side="left")
+        self.button(line,"Reconcile interrupted moves",self.reconcile,side="left",padx=6)
+        self.button(line,"Refresh",self.refresh_history,side="right")
+        frm,self.historytree=table(f,[("id","ID",50),("batch","Batch",100),("kind","Action",75),("status","Status",100),("created","UTC time",170),("source","From",350),("target","To",350)],height=14,selectmode="browse")
+        frm.pack(fill="both",expand=True)
+        self.historytree.bind("<<TreeviewSelect>>",lambda e:self.history_details())
+        panel=ttk.Frame(f,style="White.TFrame",padding=10); panel.pack(fill="both",pady=(10,0))
+        ttk.Label(panel,text="Move journal details",style="White.TLabel",font=("Segoe UI",11,"bold")).pack(anchor="w")
+        frm,self.historytext=text_box(panel,9); frm.pack(fill="both",expand=True)
+        put_text(self.historytext,"No file operations yet.")
+        ttk.Label(f,text="Recovery never deletes an ambiguous copy. To resolve an attention entry, inspect both file locations, keep a backup, then reconcile again.",style="Muted.TLabel",wraplength=850).pack(anchor="w",pady=6)
+    def refresh_history(self):
+        self.history={r["id"]:r for r in self.catalog.journal()}
+        self.historytree.delete(*self.historytree.get_children())
+        for id,r in self.history.items():
+            tag="error" if r["status"] in ("failed","attention") else "moved" if r["status"]=="done" else "review"
+            self.historytree.insert("","end",iid=str(id),values=(id,r["batch"][:10],r["kind"],r["status"],r["created"],r["source"],r["target"]),tags=(tag,))
+        self.history_details()
+    def history_details(self):
+        ids=self.historytree.selection()
+        if not ids: return put_text(self.historytext,"Select a journal row to inspect its source and destination.")
+        j=self.history[int(ids[0])]
+        put_text(self.historytext,f'{j["kind"]} · {j["status"]} · {j["created"]}\nBatch {j["batch"]}\n\nFrom: {j["source"]}\nTo: {j["target"]}\n\nSHA-256: {j["hash"]}\n{j["message"]}')
+    def undo_selected(self):
+        if not self.guard(): return
+        ids=self.historytree.selection()
+        if not ids: return self.error("Select a completed move row in the batch to undo.")
+        j=self.history[int(ids[0])]
+        batch=j["batch"]; todo=[r for r in self.history.values() if r["batch"]==batch and r["kind"]=="move" and r["status"]=="done"]
+        if not todo: return self.error("No completed moves remain to undo in this batch.")
+        if not messagebox.askyesno("Undo batch",f"Move {len(todo)} PDFs back to their original locations? Existing or changed files are protected.",parent=self.root): return
+        def done(res):
+            count,failures=res
+            self.refresh_history(); self.refresh_papers(); self.refresh_stats()
+            messagebox.showinfo("Undo result",f"{count} PDFs restored.\n"+"\n".join(failures[:20]),parent=self.root)
+        self.task("Undoing move batch...",lambda report:self.catalog.undo_batch(batch,report),done)
+    def reconcile(self):
+        if not self.guard(): return
+        self.task("Checking interrupted moves...",lambda report:self.catalog.reconcile(),lambda _:(self.refresh_history(),self.refresh_papers(),messagebox.showinfo("Journal checked","Only unambiguous entries were resolved. Attention entries require manual inspection.",parent=self.root)))
+
+def launch():
+    root=tk.Tk()
+    try: VaultApp(root)
+    except Exception as e:
+        messagebox.showerror("Could not start PYQ Vault",str(e),parent=root); root.destroy(); return
+    root.mainloop()

@@ -1,0 +1,350 @@
+"""PDF extraction, transparent classification, and question analytics."""
+from __future__ import annotations
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+from collections import Counter, defaultdict
+from pathlib import Path
+from difflib import SequenceMatcher
+import fitz
+
+UNKNOWN = "Unknown"
+MAX_YEAR = 2100
+FIELDS = ("institution", "program", "semester", "subject", "code", "year", "session", "exam", "pattern")
+STOP = set("a an the in on of to for from with and or by as is are was were be been it its this that these those what which why how state define explain describe discuss write list short note question answer marks following any each given using show find calculate".split())
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024*1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def norm(s):
+    s = unicodedata.normalize("NFKC", str(s)).casefold()
+    return " ".join(re.findall(r"[^\W_]+", s, flags=re.UNICODE))
+
+def tokens(s):
+    return {x for x in norm(s).split() if x not in STOP and len(x)>1}
+
+def contains(text, phrase):
+    p = norm(phrase)
+    return bool(p and f" {p} " in f" {norm(text)} ")
+
+def safe_component(value, limit=70):
+    v = unicodedata.normalize("NFKC", str(value or UNKNOWN))
+    v = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", v).strip(" .")
+    v = re.sub(r"\s+", " ", v)[:limit].rstrip(" .") or UNKNOWN
+    if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", v, re.I):
+        v = "_" + v
+    return v
+
+def destination(root, paper):
+    """One folder layout, using only sanitized single path components."""
+    get = lambda k: safe_component(paper.get(k))
+    folder = Path(root) / get("institution") / get("program") / ("Semester " + get("semester")) / get("subject")
+    name = " - ".join([get("code"),get("subject"),get("year"),get("session"),get("exam")])
+    return folder / (safe_component(name, 150) + ".pdf")
+
+def tesseract_path():
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            p = Path(base) / "Tesseract-OCR" / "tesseract.exe"
+            if p.is_file(): return str(p)
+    return ""
+
+def extract_pdf(path, ocr=False, language="eng", tesseract=None, cancelled=None):
+    """Returns (text, page count, used OCR, warnings); never writes the PDF."""
+    chunks, warnings, used = [], [], False
+    exe = tesseract or tesseract_path() if ocr else ""
+    if ocr and not exe:
+        warnings.append("OCR unavailable (install Tesseract).")
+    with fitz.open(str(path)) as doc:
+        if doc.needs_pass:
+            raise ValueError("Password-protected PDF: unlock a copy before scanning.")
+        count = len(doc)
+        with tempfile.TemporaryDirectory(prefix="pyq_ocr_") as tmp:
+            for i, p in enumerate(doc):
+                if cancelled and cancelled(): raise InterruptedError("Scan cancelled")
+                t = p.get_text("text", sort=True)
+                if len(norm(t)) < 80:
+                    if ocr and exe:
+                        try:
+                            img = Path(tmp) / "page.png"
+                            scale = min(2.5, 2800 / max(p.rect.width, p.rect.height, 1))
+                            p.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).save(str(img))
+                            result = subprocess.run([exe, str(img), "stdout", "-l", language, "--psm", "3"],
+                                capture_output=True, timeout=90, check=True, encoding="utf-8", errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            if len(norm(result.stdout)) > len(norm(t)):
+                                t, used = result.stdout, True
+                        except (OSError, subprocess.SubprocessError, ValueError) as e:
+                            warnings.append(f"Page {i+1}: OCR failed ({type(e).__name__})")
+                    if len(norm(t)) < 30:
+                        warnings.append(f"Page {i+1}: little or no readable text")
+                chunks.append(t)
+        return "\n\f\n".join(chunks), count, used, warnings
+
+def label(lines, pattern):
+    for line in lines:
+        match = re.match(r"\s*(?:" + pattern + r")\s*[:=–—-]\s*(.{2,100})$", line, re.I)
+        if match:
+            return match.group(1).strip()
+    return UNKNOWN
+
+def semester_value(s):
+    m = re.search(r"\b(?:semester|sem)\s*[-.: ]*\s*(1[0-2]|[1-9]|XII|XI|VIII|VII|VI|IV|IX|III|II|V|X|I)\b", s, re.I)
+    if not m: return UNKNOWN
+    a = m.group(1).upper()
+    romans = {"I":1,"II":2,"III":3,"IV":4,"V":5,"VI":6,"VII":7,"VIII":8,"IX":9,"X":10,"XI":11,"XII":12}
+    return str(romans.get(a, a))
+
+def classify(text, path, profiles=()):
+    # Prefer document headers; use filename and directory hints only as fallback.
+    lines = [l.strip() for l in text.splitlines() if l.strip()][:45]
+    header = "\n".join(lines)
+    p = Path(path)
+    hints = " ".join([p.stem] + [x.name for x in list(p.parents)[:3]]).replace("_"," ")
+    search = header + "\n" + hints
+    out = dict.fromkeys(FIELDS, UNKNOWN)
+    out["subject"] = label(lines, r"subject(?: name| title)?|course(?: name| title)?|paper(?: title| name)?|module(?: title| name)?")
+    # Remove trailing inline metadata in common formats.
+    if out["subject"] != UNKNOWN:
+        out["subject"] = re.split(r"\s+(?:code|semester|sem|date|max(?:imum)? marks)\s*[:=-]", out["subject"], 1, flags=re.I)[0].strip()
+        if re.fullmatch(r"[A-Z]{1,6}[- ]?\d{2,6}", out["subject"], re.I):
+            out["code"], out["subject"] = out["subject"], UNKNOWN
+    out["institution"] = label(lines, r"university|institution|college|institute|school|board")
+    if out["institution"] == UNKNOWN:
+        out["institution"] = next((l for l in lines[:12] if re.search(r"\b(?:university|college|institute|polytechnic|examination board)\b", l,re.I) and 5 < len(l)<90 and not re.search(r"^subject|^course|^program",l,re.I)),UNKNOWN)
+    out["program"] = label(lines, r"program(?:me)?|degree|branch|department|class")
+    if out["program"] == UNKNOWN:
+        m = re.search(r"\b(?:B\.?\s*Tech|M\.?\s*Tech|B\.?\s*E\.?|M\.?\s*E\.?|B\.?\s*Sc\.?|M\.?\s*Sc\.?|BCA|MCA|BBA|MBA|B\.?\s*Com|M\.?\s*Com|Diploma)(?=\s|[,(/-]|$)", header, re.I)
+        if m: out["program"] = m.group(0).strip()
+    out["semester"] = semester_value(header)
+    if out["semester"] == UNKNOWN: out["semester"] = semester_value(hints)
+    code = label(lines, r"(?:subject|paper|course|module)\s*(?:code|id|no\.?|number)")
+    if code != UNKNOWN:
+        m = re.match(r"[A-Za-z0-9]+(?:[- /][A-Za-z0-9]+){0,2}", code)
+        out["code"] = m.group(0) if m else code
+    if out["code"] == UNKNOWN:
+        m = re.search(r"\b(?:subject|paper|course)\s*code\s*[:=-]?\s*([A-Z]{1,8}\s*-?\s*\d{2,8}|\d{4,8})\b", header, re.I)
+        if m: out["code"] = m.group(1).strip()
+    # Match user-maintained subject profiles by alias and subject code.
+    scored = []
+    for prof in profiles:
+        aliases = [prof["subject"], *prof.get("aliases", [])]
+        points = 0
+        if out["subject"] != UNKNOWN and any(norm(out["subject"]) == norm(a) for a in aliases): points += 100
+        if prof.get("code") and (norm(out["code"]) == norm(prof["code"]) or contains(header, prof["code"])): points += 80
+        if any(contains(header, a) for a in aliases if len(norm(a))>=3): points += 30
+        if any(contains(hints, a) for a in aliases if len(norm(a))>=3): points += 15
+        if points:
+            if prof.get("institution") and norm(out["institution"]) == norm(prof["institution"]): points += 10
+            if prof.get("semester") and out["semester"] == str(prof["semester"]): points += 8
+            scored.append((points, prof))
+    scored.sort(key=lambda s:s[0], reverse=True)
+    notes = []
+    if scored and (len(scored)==1 or scored[0][0] > scored[1][0]):
+        pr = scored[0][1]
+        if out["subject"] == UNKNOWN or any(norm(out["subject"]) == norm(a) for a in [pr["subject"],*pr.get("aliases",[])]):
+            out["subject"] = pr["subject"]
+        if norm(out["subject"]) == norm(pr["subject"]):
+            for field in ("institution","program","semester","code"):
+                if out[field] == UNKNOWN and pr.get(field):
+                    out[field] = str(pr[field])
+    elif scored: notes.append("Multiple equally plausible subject profiles.")
+    # A standalone header title or a descriptive filename can be a helpful draft,
+    # but these guesses must always be verified before file movement.
+    if out["subject"] == UNKNOWN:
+        excluded = re.compile(r"\b(?:university|institute|college|board|exam(?:ination)?|paper|syllabus|course outline|lecture notes|answer key|unit|module|course code|subject code|semester|programme?|degree|branch|department|class|max(?:imum)? marks|total marks|duration|time allowed|instructions?|date|winter|summer|spring|fall|autumn|pattern|regulation|b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|section)\b", re.I)
+        candidate = next((l for l in lines[:15] if 5 <= len(l) <= 60 and 2 <= len(l.split()) <= 9
+            and not excluded.search(l) and not re.match(r"^(?:Q\d+|\d+|[A-Za-z]+[- ]?\d+|(?:define|explain|describe|discuss|answer|attempt)\b)",l,re.I)
+            and not re.search(r"[:?=]|\b\d{4}\b",l)
+            and sum(c.isalpha() for c in l) >= 5), None)
+        if candidate:
+            out["subject"]=candidate
+            notes.append("Verify subject: inferred from an unlabeled header.")
+        else:
+            stem=p.stem.replace("_"," ").replace("-"," ")
+            if re.search(r"\b(?:19[89]\d|20\d{2}|semester|sem|exam|pyq|midsem|endsem|question paper)\b",stem,re.I):
+                draft=re.sub(r"\b(?:19[89]\d|20\d{2}|semester\s*[IVX\d]+|sem\s*[IVX\d]+|exam(?:ination)?|pyq|mid\s*sem|end\s*sem|question\s*paper|winter|summer|spring|autumn|fall|pdf|set\s*[A-Z0-9]+)\b"," ",stem,flags=re.I)
+                draft=re.sub(r"\s+"," ",draft).strip(" .-")
+                if len(draft)>=3 and sum(c.isalpha() for c in draft)>=3 and len(draft)<=70:
+                    out["subject"]=draft
+                    notes.append("Verify subject: inferred from filename.")
+    # Exam pattern/regulation is optional metadata, not inferred from exam year.
+    out["pattern"]=label(lines,r"(?:exam(?:ination)?\s*)?pattern|regulation|scheme|curriculum")
+    if out["pattern"] == UNKNOWN:
+        match=re.search(r"\b(?:20\d{2}\s+pattern|pattern\s+(?:20\d{2}|CBCS|NEP)|(?:CBCS|NEP)(?:\s+20\d{2})?)\b",header,re.I)
+        if match: out["pattern"]=match.group(0)
+    # Dates: first look for lines specifically about examination/session/year/date.
+    preferred = "\n".join(l for l in lines if re.search(r"\b(?:exam(?:ination)?|year|date|session|summer|winter|spring|autumn|fall|[a-z]+ber|january|february|march|april|may|june|july|august)\b",l,re.I))
+    year_pat = r"(?<!\d)(19[8-9]\d|20\d{2}|2100)(?!\d)"
+    for area in (preferred, header, hints):
+        area=re.sub(r"\b(?:20\d{2}\s+(?:pattern|regulation)|(?:pattern|regulation)\s*[:=-]?\s*20\d{2})\b","",area,flags=re.I)
+        years = list(dict.fromkeys(re.findall(year_pat, area)))
+        if len(years)==1:
+            out["year"] = years[0]; break
+        if len(years)>1:
+            notes.append("Multiple possible years; verify."); break
+    for area in (preferred, header, hints):
+        m = re.search(r"\b(summer|winter|spring|autumn|fall|monsoon|january|february|march|april|may|june|july|august|september|october|november|december)\b",area,re.I)
+        # Ignore modal 'may' unless near a year or exam header.
+        if m and (m.group(0).lower()!="may" or re.search(r"\bmay\s*[-/]?\s*\d",area,re.I)):
+            out["session"] = m.group(0).title(); break
+    for pattern, name in [
+        (r"\b(?:supplementary|backlog|reappear|arrear|re[- ]?exam|atkt)\b", "Supplementary"),
+        (r"\b(?:end[- ]?sem(?:ester)?|end[- ]?term|final exam|ese|annual exam)\b", "End Sem"),
+        (r"\b(?:mid[- ]?sem(?:ester)?|mid[- ]?term|midterm|mse)\b", "Mid Sem"),
+        (r"\b(?:internal assessment|unit test|class test|internal test|cia|sessional)\b","Internal"),
+        (r"\b(?:entrance exam|competitive exam|mock test|practice test)\b","Entrance / Practice"),
+    ]:
+        if re.search(pattern,search,re.I): out["exam"]=name; break
+    q_count = len(re.findall(r"(?im)^\s*(?:Q(?:uestion)?\.?\s*\d+\b|\d+[.)]\s+)", text))
+    signals = bool(re.search(r"\b(question paper|answer any|attempt any|maximum marks|total marks|time allowed|examination|exam duration)\b",header,re.I))
+    looks_paper = signals or q_count>=3
+    if re.search(r"\b(?:syllabus|course outline|lecture notes|answer key|solutions manual)\b",header[:300],re.I):
+        looks_paper = False; notes.append("Header resembles syllabus/notes/answer key.")
+    # A completeness signal, not a calibrated probability.
+    points = sum(out[k] != UNKNOWN for k in FIELDS)
+    score = min(100, round(100*(points/len(FIELDS))*.75 + (25 if looks_paper else 0)))
+    if not looks_paper: notes.append("Not clearly a question paper.")
+    if out["subject"] == UNKNOWN: notes.append("Subject needs manual identification.")
+    if out["year"] == UNKNOWN: notes.append("Exam year unknown.")
+    if not text.strip(): notes.append("No text extracted.")
+    return out | {"confidence":score, "paper_like":int(looks_paper), "notes":" ".join(notes)}
+
+def shingles(txt):
+    # Order-sensitive 3-word phrases, excluding tiny or empty documents.
+    words = norm(txt).split()
+    return set(zip(words, words[1:], words[2:])) if len(words)>=35 else set()
+
+def jaccard(a,b):
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+def parse_syllabus(text):
+    """Draft unit topics from explicit Unit/Module headings; user must verify."""
+    chunks = re.split(r"(?im)^\s*(?:unit|module)\s*[-:. ]*\s*(\d+|[ivx]+)\b\s*[:.\-–—]?\s*",text)
+    units = {}
+    for i in range(1,len(chunks)-1,2):
+        label = "Unit " + chunks[i].upper()
+        content = chunks[i+1].replace("\f"," ")
+        pieces = re.split(r"[,;\n]+", content)
+        items = [re.sub(r"\s+"," ",p).strip(" .:-") for p in pieces]
+        units[label] = list(dict.fromkeys(x.lower() for x in items if 3<=len(x)<=120))[:50]
+    return units
+
+QUESTION_START = re.compile(r"^\s*(?:(?:Q(?:uestion)?\.?\s*)?(\d{1,2})(?:\s*[.):-]|\s+(?=[A-Za-z(]))|\(([a-z])\)|([a-z])[.)])\s*(.*)$",re.I)
+MARKS = re.compile(r"\s*(?:\[\s*(\d+(?:\.\d+)?)\s*(?:marks?|m)?\s*\]|\(\s*(\d+(?:\.\d+)?)\s*(?:marks?|m)\s*\)|\b(\d+(?:\.\d+)?)\s*marks?\s*\)?|\(\s*(\d+(?:\.\d+)?)\s*\))\s*$",re.I)
+def extract_questions(text):
+    """Heuristic numbered questions and subparts, preserving page and explicit marks."""
+    results=[]
+    current=None
+    main=None
+    def finish():
+        nonlocal current
+        if current:
+            content=" ".join(current.pop("lines")).strip()
+            match=MARKS.search(content)
+            current["marks"]=float(next(x for x in match.groups() if x)) if match else None
+            current["text"]=content[:match.start()].strip() if match else content
+            if len(norm(current["text"]))>=12 and len(norm(current["text"]).split())>=3:
+                results.append(current)
+        current=None
+    for page, block in enumerate(text.split("\f"),1):
+        for raw in block.splitlines():
+            line=raw.strip()
+            if not line: continue
+            if re.match(r"^(?:page\s+\d+|turn over|p\.t\.o\.?|end of (?:paper|question paper)|section\s+[A-Z]\b|or\s*$|total marks|instructions?\s*:)",line,re.I):
+                finish(); continue
+            m=QUESTION_START.match(line)
+            if m:
+                number, letter1, letter2, body=m.groups()
+                # Plain numbered lines before actual questions may be instructions.
+                if re.match(r"^(?:all questions|figures to the right|attempt|assume suitable|use of|draw neat|answer any)\b",body,re.I) and not body.endswith("?"):
+                    finish(); continue
+                finish()
+                if number: main=number
+                letter=letter1 or letter2
+                number=(main or "?") + (letter.lower() if letter else "")
+                current={"number":number,"page":page,"lines":[body]}
+            elif current:
+                current["lines"].append(line)
+    finish()
+    return results
+
+def get_units(profiles, paper):
+    matches = []
+    for p in profiles:
+        if norm(p["subject"]) != norm(paper.get("subject")): continue
+        checks=[k for k in ("institution","program","semester","code") if p.get(k)]
+        if any(paper.get(k) not in ("",UNKNOWN,None) and norm(paper[k])!=norm(p[k]) for k in checks): continue
+        score=sum(norm(paper.get(k))==norm(p[k]) for k in checks)
+        matches.append((score,p))
+    matches.sort(key=lambda x:x[0], reverse=True)
+    if not matches or (len(matches)>1 and matches[0][0]==matches[1][0]): return {}
+    return matches[0][1].get("units",{})
+
+def match_unit(question, units):
+    scores=[]
+    qt=tokens(question)
+    for unit, phrases in units.items():
+        score = 0
+        for phrase in phrases:
+            pt=tokens(phrase)
+            if not pt: continue
+            if contains(question,phrase): score+= min(3,len(pt))
+            elif len(pt)>=2 and pt <= qt: score+=1.5
+        if score: scores.append((score,unit))
+    scores.sort(reverse=True)
+    if not scores or (len(scores)>1 and scores[0][0]==scores[1][0]): return "Unmapped"
+    return scores[0][1]
+
+def build_analysis(papers, profiles=(), threshold=.72):
+    """Lexical repeated-question clustering within subject/institution/program/code/semester.
+    Counts distinct papers and preserves source references; no semantic model required.
+    """
+    questions=[]; clusters=[]; groups=defaultdict(list); totals=defaultdict(lambda:[0,0,0.0])
+    unknown_marks=0
+    seen=set()
+    for p in papers:
+        if not p.get("text") or not p.get("hash") or p["hash"] in seen: continue
+        seen.add(p["hash"])
+        key=tuple(norm(p.get(k,UNKNOWN)) for k in ("institution","program","semester","subject","code"))
+        if p.get("subject",UNKNOWN)==UNKNOWN: key+= (p["hash"],)
+        units=get_units(profiles,p)
+        for q in extract_questions(p["text"]):
+            q.update(paper_id=p["id"], subject=p["subject"], year=p["year"], path=p["path"],
+                     paper_hash=p["hash"], unit=match_unit(q["text"],units))
+            questions.append(q)
+            row=totals[(p["institution"], p["program"],p["semester"],p["subject"],p["code"],q["unit"])]
+            row[0]+=1
+            if q["marks"] is not None: row[1]+=1; row[2]+=q["marks"]
+            else: unknown_marks+=1
+            qt=tokens(q["text"])
+            if len(qt)<2: continue
+            best=None; best_score=0
+            for c in groups[key]:
+                similarity=jaccard(qt,c["tokens"])
+                if similarity>=threshold and similarity>best_score:
+                    best,best_score=c,similarity
+            if best:
+                best["items"].append(q)
+            else:
+                groups[key].append({"text":q["text"],"tokens":qt,"items":[q]})
+    for group in groups.values():
+        for c in group:
+            count=len({q["paper_hash"] for q in c["items"]})
+            if count>=2:
+                clusters.append({"text":c["text"],"count":count,"subject":c["items"][0]["subject"],"items":c["items"]})
+    clusters.sort(key=lambda c:(-c["count"],c["subject"],c["text"]))
+    unit_rows=[{"institution":k[0],"program":k[1],"semester":k[2],"subject":k[3],"code":k[4],"unit":k[5],"questions":v[0],"marked":v[1],"marks":v[2]} for k,v in sorted(totals.items())]
+    return {"questions":questions,"clusters":clusters,"units":unit_rows,"unknown_marks":unknown_marks}
