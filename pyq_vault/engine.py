@@ -77,9 +77,18 @@ def document_kind(text, path, looks_paper=False):
            and not re.match(r"^(?:do not|refer|see|check|use|write|attach|submit|compare|explain)\b",line)
            for line in header[:15]):
         return ANSWER_KEY
-    if any(re.match(r"^(?:syllabus|course outline|lecture notes)\b", line) for line in header):
+    if known_nonpaper(text,path):
         return OTHER
     return QUESTION_PAPER if looks_paper else OTHER
+
+def known_nonpaper(text,path):
+    """Only clear document labels are excluded from the question-paper review queue."""
+    marker=r"(?:syllabus|course outline|lecture notes|time\s*table|academic calendar|assignment|laboratory manual|lab manual|textbook)"
+    lines=[norm(l) for l in text.splitlines() if l.strip()][:15]
+    filename=norm(Path(path).stem)
+    return (any(re.match(r"^"+marker+r"\b",line) for line in lines)
+            or bool(re.search(r"(?:^|\b)"+marker+r"(?:\b|$)",filename)
+                        and not re.search(r"\b(?:question paper|exam paper|pyq|qp)\b",filename)))
 
 def detect_paper_set(header, filename):
     sources=[line for line in header.splitlines()[:20] if
@@ -162,7 +171,7 @@ def tesseract_path():
             if p.is_file(): return str(p)
     return ""
 
-def extract_pdf(path, ocr=False, language="eng", tesseract=None, cancelled=None):
+def extract_pdf(path, ocr=False, language="eng", tesseract=None, cancelled=None, page_progress=None):
     """Returns (text, page count, used OCR, warnings); never writes the PDF."""
     chunks, warnings, used = [], [], False
     exe = tesseract or tesseract_path() if ocr else ""
@@ -175,10 +184,12 @@ def extract_pdf(path, ocr=False, language="eng", tesseract=None, cancelled=None)
         with tempfile.TemporaryDirectory(prefix="pyq_ocr_") as tmp:
             for i, p in enumerate(doc):
                 if cancelled and cancelled(): raise InterruptedError("Scan cancelled")
+                if page_progress: page_progress(i+1,count,"Reading page")
                 t = p.get_text("text", sort=True)
                 if len(norm(t)) < 80:
                     if ocr and exe:
                         try:
+                            if page_progress: page_progress(i+1,count,"OCR page")
                             img = Path(tmp) / "page.png"
                             scale = min(2.5, 2800 / max(p.rect.width, p.rect.height, 1))
                             p.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).save(str(img))
@@ -208,15 +219,75 @@ def semester_value(s):
     romans = {"I":1,"II":2,"III":3,"IV":4,"V":5,"VI":6,"VII":7,"VIII":8,"IX":9,"X":10,"XI":11,"XII":12}
     return str(romans.get(a, a))
 
+SUBJECT_EXCLUDES=re.compile(r"\b(?:university|institute|college|board|exam(?:ination)?|paper|syllabus|course outline|lecture notes|"+KEY_MARKERS+r"|solutions?|answers?|questions?|unit|module|course code|subject code|semester|programme?|degree|branch|department|class|max(?:imum)? marks|total marks|marks?|duration|time allowed|instructions?|date|winter|summer|spring|autumn|fall|pattern|regulation|b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|section|compulsory|attempt|seat|roll|hours?|minutes?|page|academic|scheme|test|assessment|downloads?|documents?|archive|old|new|misc|folder|study material)\b",re.I)
+MONTHS = r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+YEAR_PATTERN=r"(?<!\d)(19[8-9]\d|20\d{2}|2100)(?!\d)"
+
+def subject_title(value,short=False):
+    v=re.sub(r"[_-]+"," ",str(value)).strip(" .")
+    v=re.sub(r"\s+"," ",v)
+    if not (3<=len(v)<=85 and sum(c.isalpha() for c in v)>=3): return ""
+    if SUBJECT_EXCLUDES.search(v) or re.search(r"[:?=]|\d{4}|\b(?:sem|"+MONTHS+r")\b",v,re.I): return ""
+    if re.match(r"^(?:Q\d+|\d+|(?:define|explain|describe|discuss|answer|attempt|solve|state|write|note|choose|all)\b)",v,re.I): return ""
+    if v.casefold() in {"general","unknown","untitled","miscellaneous","pdfs","notes","scan","scans","files","sample","samples","djsce","pyqs","pyq","qp","qp papers"}: return ""
+    if not short and (len(v.split())<2 or len(v.split())>9): return ""
+    if not short and re.fullmatch(r"[A-Za-z]{1,8}[- ]?\d{1,8}",v): return ""
+    return v
+
+def subject_acronym(value):
+    words=[w for w in norm(value).split() if w not in {"and","of","for","the","in","to","a","&"}]
+    return "".join(w[0] for w in words) if len(words)>1 else ""
+
+def subject_agrees(a,b):
+    if not a or not b: return False
+    na,nb=norm(a),norm(b)
+    return na==nb or (len(na)>=3 and na==subject_acronym(b)) or (len(nb)>=3 and nb==subject_acronym(a))
+
+def filename_subject(path):
+    name=Path(path).stem.replace("_"," ").replace("-"," ")
+    name=re.sub(r"\b(?:19[89]\d|20\d{2}|2100|(?:semester|sem)\s*[IVX\d]+|mid\s*sem(?:ester)?|end\s*sem(?:ester)?|in\s*sem(?:ester)?|question\s*papers?|exam(?:ination)?|paper|pyqs?|qp|ak|winter|summer|spring|autumn|fall|monsoon|"+MONTHS+r"|pdf|set\s*[A-Z0-9]+|"+KEY_MARKERS+r"|solutions?|answers)\b"," ",name,flags=re.I)
+    return subject_title(name,short=True)
+
+def infer_subject(lines,path,out,header):
+    """Choose a credible header title, or corroborate a folder/filename title."""
+    name=filename_subject(path)
+    folders=[subject_title(p.name,short=True) for p in list(Path(path).parents)[:3]]
+    folders=[x for x in folders if x]
+    titles=list(dict.fromkeys(subject_title(l,short=True) for l in lines[:18]))
+    titles=[x for x in titles if x and not re.fullmatch(r"[A-Z\d]{2,10}",x)]
+    corroborated=[t for t in titles if any(subject_agrees(t,h) for h in [name,*folders])]
+    if len(corroborated)==1:
+        return corroborated[0],"Inferred subject: header and filename/folder agree."
+    if len(corroborated)>1:
+        return corroborated[0],"Verify subject: multiple plausible header titles."
+    # A unique title in a structured examination header is stronger than a casual filename.
+    structured=sum(out[k]!=UNKNOWN for k in ("institution","program","semester","code"))
+    exam=bool(re.search(r"\b(?:question paper|examination|exam|maximum marks|total marks|time allowed)\b",header,re.I))
+    if len(titles)==1 and structured>=2 and exam and out["code"]!=UNKNOWN and subject_title(titles[0]):
+        return titles[0],"Inferred subject: unique title in a structured examination header."
+    folder_match=[f for f in folders if subject_agrees(f,name) or contains(header,f)]
+    if len(set(folder_match))==1:
+        return folder_match[0],"Inferred subject: folder agrees with filename or document header."
+    if titles:
+        return titles[0],"Verify subject: inferred from an unlabeled header." if len(titles)==1 else "Verify subject: multiple plausible header titles."
+    if name and not re.fullmatch(r"(?:unknown|scan|file|document|untitled|img|image) *[0-9]*",name,re.I):
+        return name,"Verify subject: inferred from filename."
+    return UNKNOWN,""
+
 def classify(text, path, profiles=()):
     # Prefer document headers; use filename and directory hints only as fallback.
     lines = [l.strip() for l in text.splitlines() if l.strip()][:45]
+    # Metadata normally precedes Q1. Avoid interpreting dates and topic phrases
+    # in the examination questions as the paper's academic identity.
+    for i,l in enumerate(lines):
+        if i>0 and re.match(r"^(?:Q(?:uestion)?\.?\s*\d+\b|\d+[.)]\s+\S+)",l,re.I):
+            lines=lines[:i]; break
     header = "\n".join(lines)
     p = Path(path)
     hints = " ".join([p.stem] + [x.name for x in list(p.parents)[:3]]).replace("_"," ")
     search = header + "\n" + hints
     out = dict.fromkeys(FIELDS, UNKNOWN)
-    out["subject"] = label(lines, r"subject(?: name| title)?|course(?: name| title)?|paper(?: title| name)?|module(?: title| name)?")
+    out["subject"] = label(lines, r"(?:subject|sub\.?)\s*(?:name|title)?|course(?: name| title)?|paper(?: title| name)?|module(?: title| name)?")
     # Remove trailing inline metadata in common formats.
     if out["subject"] != UNKNOWN:
         out["subject"] = re.split(r"\s+(?:code|semester|sem|date|max(?:imum)? marks)\s*[:=-]", out["subject"], 1, flags=re.I)[0].strip()
@@ -231,13 +302,22 @@ def classify(text, path, profiles=()):
         if m: out["program"] = m.group(0).strip()
     out["semester"] = semester_value(header)
     if out["semester"] == UNKNOWN: out["semester"] = semester_value(hints)
-    code = label(lines, r"(?:subject|paper|course|module)\s*(?:code|id|no\.?|number)")
+    code = label(lines, r"(?:subject|sub\.?|paper|course|module)\s*(?:code|id|no\.?|number)")
     if code != UNKNOWN:
         m = re.match(r"[A-Za-z0-9]+(?:[- /][A-Za-z0-9]+){0,2}", code)
         out["code"] = m.group(0) if m else code
     if out["code"] == UNKNOWN:
         m = re.search(r"\b(?:subject|paper|course)\s*code\s*[:=-]?\s*([A-Z]{1,8}\s*-?\s*\d{2,8}|\d{4,8})\b", header, re.I)
         if m: out["code"] = m.group(1).strip()
+    # A code and title on the same header line provide independent evidence.
+    if out["subject"]==UNKNOWN:
+        pairs=[]
+        for line in lines[:16]:
+            m=re.fullmatch(r"(?:subject|course|paper)?\s*(?:code)?\s*[:\-]?\s*([A-Z]{2,9}\d{3,6}[A-Z]?)\s*[-:–—/]\s*(.{4,80})",line)
+            if m and subject_title(m[2]) and m[1][:3] not in ("SEM","DEC","NOV","MAY","JAN"):
+                pairs.append((m[1],m[2]))
+        if len(pairs)==1 and out["code"] in (UNKNOWN,pairs[0][0]):
+            out["code"],out["subject"]=pairs[0]
     # Match user-maintained subject profiles by alias and subject code.
     scored = []
     for prof in profiles:
@@ -262,50 +342,43 @@ def classify(text, path, profiles=()):
                 if out[field] == UNKNOWN and pr.get(field):
                     out[field] = str(pr[field])
     elif scored: notes.append("Multiple equally plausible subject profiles.")
-    # A standalone header title or a descriptive filename can be a helpful draft,
-    # but these guesses must always be verified before file movement.
+    # Corroborate title hints before trusting them. Uncertain filename-only drafts
+    # remain in the review queue.
     if out["subject"] == UNKNOWN:
-        excluded = re.compile(r"\b(?:university|institute|college|board|exam(?:ination)?|paper|syllabus|course outline|lecture notes|"+KEY_MARKERS+r"|solutions?|answers?|unit|module|course code|subject code|semester|programme?|degree|branch|department|class|max(?:imum)? marks|total marks|duration|time allowed|instructions?|date|winter|summer|spring|fall|autumn|pattern|regulation|b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|section)\b", re.I)
-        candidate = next((l for l in lines[:15] if 5 <= len(l) <= 60 and 2 <= len(l.split()) <= 9
-            and not excluded.search(l) and not re.match(r"^(?:Q\d+|\d+|[A-Za-z]+[- ]?\d+|(?:define|explain|describe|discuss|answer|attempt)\b)",l,re.I)
-            and not re.search(r"[:?=]|\b\d{4}\b",l)
-            and sum(c.isalpha() for c in l) >= 5), None)
-        if candidate:
-            out["subject"]=candidate
-            notes.append("Verify subject: inferred from an unlabeled header.")
-        else:
-            stem=p.stem.replace("_"," ").replace("-"," ")
-            if re.search(r"\b(?:19[89]\d|20\d{2}|semester|sem|exam|pyq|midsem|endsem|question paper)\b",stem,re.I):
-                draft=re.sub(r"\b(?:19[89]\d|20\d{2}|semester\s*[IVX\d]+|sem\s*[IVX\d]+|exam(?:ination)?|pyq|mid\s*sem|end\s*sem|question\s*paper|winter|summer|spring|autumn|fall|pdf|set\s*[A-Z0-9]+)\b"," ",stem,flags=re.I)
-                draft=re.sub(r"\b(?:"+KEY_MARKERS+r"|solutions?|answers)\b"," ",draft,flags=re.I)
-                draft=re.sub(r"\s+"," ",draft).strip(" .-")
-                if len(draft)>=3 and sum(c.isalpha() for c in draft)>=3 and len(draft)<=70:
-                    out["subject"]=draft
-                    notes.append("Verify subject: inferred from filename.")
+        out["subject"],note=infer_subject(lines,p,out,header)
+        if note: notes.append(note)
     # Exam pattern/regulation is optional metadata, not inferred from exam year.
     out["pattern"]=label(lines,r"(?:exam(?:ination)?\s*)?pattern|regulation|scheme|curriculum")
     if out["pattern"] == UNKNOWN:
         match=re.search(r"\b(?:20\d{2}\s+pattern|pattern\s+(?:20\d{2}|CBCS|NEP)|(?:CBCS|NEP)(?:\s+20\d{2})?)\b",header,re.I)
         if match: out["pattern"]=match.group(0)
     # Dates: first look for lines specifically about examination/session/year/date.
-    preferred = "\n".join(l for l in lines if re.search(r"\b(?:exam(?:ination)?|year|date|session|summer|winter|spring|autumn|fall|[a-z]+ber|january|february|march|april|may|june|july|august)\b",l,re.I))
-    year_pat = r"(?<!\d)(19[8-9]\d|20\d{2}|2100)(?!\d)"
-    for area in (preferred, header, hints):
+    preferred = "\n".join(l for l in lines if re.search(r"\b(?:exam(?:ination)?|year|date|session|summer|winter|spring|autumn|fall|"+MONTHS+r")\b",l,re.I)
+                          and not re.search(r"\bacademic\s+year\b",l,re.I))
+    year_header="\n".join(l for l in lines if not re.search(r"\bacademic\s+year\b",l,re.I))
+    stem=p.stem.replace("_"," ").replace("-"," ")
+    explicit_years=set(re.findall(YEAR_PATTERN,preferred))
+    name_years=set(re.findall(YEAR_PATTERN,stem))
+    if len(explicit_years)==len(name_years)==1 and explicit_years!=name_years:
+        notes.append("Multiple possible years; filename and header disagree.")
+    for area in (preferred, year_header, stem, hints):
         area=re.sub(r"\b(?:20\d{2}\s+(?:pattern|regulation)|(?:pattern|regulation)\s*[:=-]?\s*20\d{2})\b","",area,flags=re.I)
-        years = list(dict.fromkeys(re.findall(year_pat, area)))
+        years = list(dict.fromkeys(re.findall(YEAR_PATTERN, area)))
         if len(years)==1:
             out["year"] = years[0]; break
         if len(years)>1:
             notes.append("Multiple possible years; verify."); break
-    for area in (preferred, header, hints):
-        m = re.search(r"\b(summer|winter|spring|autumn|fall|monsoon|january|february|march|april|may|june|july|august|september|october|november|december)\b",area,re.I)
+    for area in (preferred, stem, header, hints):
+        m = re.search(r"\b(summer|winter|spring|autumn|fall|monsoon|"+MONTHS+r")\b",area,re.I)
         # Ignore modal 'may' unless near a year or exam header.
         if m and (m.group(0).lower()!="may" or re.search(r"\bmay\s*[-/]?\s*\d",area,re.I)):
-            out["session"] = m.group(0).title(); break
+            value=m.group(0).lower()
+            month_names={"jan":"January","feb":"February","mar":"March","apr":"April","may":"May","jun":"June","jul":"July","aug":"August","sep":"September","oct":"October","nov":"November","dec":"December"}
+            out["session"] = month_names.get(value[:3],value.title()); break
     for pattern, name in [
         (r"\b(?:supplementary|backlog|reappear|arrear|re[- ]?exam|atkt)\b", "Supplementary"),
         (r"\b(?:end[- ]?sem(?:ester)?|end[- ]?term|final exam|ese|annual exam)\b", "End Sem"),
-        (r"\b(?:mid[- ]?sem(?:ester)?|mid[- ]?term|midterm|mse)\b", "Mid Sem"),
+        (r"\b(?:mid[- ]?sem(?:ester)?|in[- ]?sem(?:ester)?|mid[- ]?term|midterm|mse)\b", "Mid Sem"),
         (r"\b(?:internal assessment|unit test|class test|internal test|cia|sessional)\b","Internal"),
         (r"\b(?:entrance exam|competitive exam|mock test|practice test)\b","Entrance / Practice"),
     ]:
@@ -317,11 +390,17 @@ def classify(text, path, profiles=()):
     kind = document_kind(text,p,looks_paper)
     looks_paper = kind == QUESTION_PAPER
     if kind==ANSWER_KEY: notes.append("Detected answer key or solutions document.")
-    elif kind==OTHER: notes.append("Not clearly a question paper.")
+    elif kind==OTHER:
+        notes.append("Non-PYQ document: recognized syllabus, notes or other labeled material." if known_nonpaper(text,p) else "Not clearly a question paper.")
     # A completeness signal, not a calibrated probability.
     core_fields=FIELDS[:-1]  # A paper set is optional and does not reduce completeness.
     points = sum(out[k] != UNKNOWN for k in core_fields)
     score = min(100, round(100*(points/len(core_fields))*.75 + (25 if looks_paper else 0)))
+    if kind==QUESTION_PAPER and out["subject"]!=UNKNOWN and not any("Verify subject:" in n for n in notes):
+        supported=any(re.match(r"^(?:subject|sub\.?|course|paper|module)\s*(?:name|title)?\s*[:=–—-]",l,re.I) for l in lines)
+        if supported: notes.append("Subject from labeled field.")
+        elif any(out["code"] in line and out["subject"] in line for line in lines) and out["code"]!=UNKNOWN: notes.append("Subject from labeled field.")
+        elif scored and scored[0][0]>=80: notes.append("Subject from matching profile.")
     if out["subject"] == UNKNOWN: notes.append("Subject needs manual identification.")
     if out["year"] == UNKNOWN: notes.append("Exam year unknown.")
     if not text.strip(): notes.append("No text extracted.")

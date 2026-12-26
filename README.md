@@ -1,9 +1,15 @@
 # PYQ Vault
 **A local, universal previous-year question-paper organizer**
 
-Version 1.1 · Python desktop application · Windows-first, with Linux/macOS source compatibility.
+Version 1.2 · Python desktop application · Windows-first, with Linux/macOS source compatibility.
 
 PYQ Vault recursively reads PDFs from multiple folders, builds a searchable SQLite catalog, suggests metadata, detects duplicate candidates, and securely moves reviewed files into one organized library. It detects separate answer keys, matches them to question papers and places them next to the matched papers. It also drafts syllabus units, indexes individual questions, finds lexical repetitions, totals explicitly printed marks, exports Excel workbooks, merges PDFs and journals reversible moves. No cloud API, account, token or paid AI service is needed.
+
+## Updating an existing catalog
+
+After updating the source and restarting Vault, open **Paper library → Reclassify unverified**. This uses cached text and original paths, skips verified, already organized and unreadable entries, and leaves the PDFs in place. Use **Review groups** to filter by cause. For a group that shares missing metadata, select related rows and use **Bulk edit**. Rescan files with missing text using OCR.
+
+The scan panel shows PDF counts, percentage, filename, page number, OCR activity and elapsed time. The remaining time is an estimate based on completed PDFs. Large scanned papers can change it significantly. File discovery, duplicate checks and key matching have separate activity indicators. A full PDF count can appear while those checks finish. Cancelling preserves completed records. Run a complete scan before organizing a partially scanned collection.
 
 ## 1. Windows quick start
 
@@ -88,7 +94,7 @@ On your real collection, **make a separate backup first**. Try a small number of
 - Read the details panel, including classification notes, OCR issues, duplicate candidate IDs and extracted text. Open PDF uses the operating system's default viewer.
 - Edit / verify lets you change institution, program, semester, subject, subject code, year, session, exam type, regulation/pattern, paper set and document type. Fields can be `Unknown` instead of guessed. Check verification only after inspecting the actual paper. A bulk edit applies only nonblank metadata fields across selected papers.
 - Select ready automatically selects ready, non-organized and non-duplicate-candidate papers from the visible table. It never moves anything.
-- The score is the proportion of detected core metadata plus a question-paper signal. It is **not a calibrated probability or an accuracy guarantee**. Unknown or filename/header-inferred subjects and ambiguous years require manual verification unless explicitly resolved; other non-paper documents, unpaired answer keys and errors are marked for review.
+- The score is the proportion of detected core metadata plus a question-paper signal. It is **not a calibrated probability or an accuracy guarantee**. A labeled subject or corroborated title and a clear year can qualify a question paper even with incomplete optional metadata. Filename-only guesses and conflicting years stay in review. Recognized supporting documents, missing files and read errors have separate filters. Duplicate flags may overlap other counts. Check the proposed destinations before confirming a move.
 - Reclassify unverified applies newly imported/edited profiles to unverified, non-moved catalog entries, without rereading the PDFs. Rescan if the file changed or OCR was previously unavailable.
 
 ### Move selected (the default organization method)

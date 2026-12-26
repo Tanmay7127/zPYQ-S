@@ -137,11 +137,13 @@ class Catalog:
                 if values: cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in values)+" WHERE id=?",(*values.values(),id))
         self.refresh_pairs()
 
-    def resuggest(self, ids=None):
+    def resuggest(self, ids=None, progress=lambda *args:None):
         profiles=self.profiles()
         wanted=set(ids) if ids is not None else None
         count=0
-        for p in self.all():
+        records=self.all()
+        for i,p in enumerate(records):
+            progress(i,len(records),"Reclassifying · "+Path(p["path"]).name)
             if p["confirmed"] or p["moved"] or p["error"] or (wanted is not None and p["id"] not in wanted): continue
             new=classify(p["text"],p["original_path"] or p["path"],profiles)
             if p["type_locked"]:
@@ -149,6 +151,8 @@ class Catalog:
             with self.connect() as cx:
                 cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in new)+" WHERE id=?",(*new.values(),p["id"]))
             count+=1
+        progress(len(records),0,"Checking duplicates and matching keys…")
+        self.refresh_duplicates()
         self.refresh_pairs()
         return count
 
@@ -178,7 +182,9 @@ class Catalog:
         found=[]; seen=set(); warnings=[]
         out=Path(output).resolve() if output else None
         def onerror(e): warnings.append(str(e))
+        progress(0,0,"Discovering PDF files…")
         for root in roots:
+            if cancelled(): break
             root=Path(root).resolve()
             if not root.is_dir(): warnings.append(f"Folder unavailable: {root}"); continue
             if out and root.is_relative_to(out):
@@ -191,17 +197,21 @@ class Catalog:
                     if p.suffix.lower()!=".pdf" or p.is_symlink(): continue
                     if key(p) not in seen:
                         found.append(p); seen.add(key(p))
+                        if len(found)%50==0: progress(0,0,f"Discovering PDF files… {len(found):,} found so far")
         found.sort(key=lambda p:str(p).casefold())
         profiles=self.profiles(); done=0; errors=0
         for i,path in enumerate(found):
             if cancelled(): break
-            progress(i,len(found),str(path))
+            progress(done,len(found),f"Reading {path.name}")
             base=dict(path=canonical(path),path_key=key(path),hash="",text="",pages=0,ocr=0,
                       error="",mtime_ns=0,size=0,scanned=now(),confirmed=0,moved=0)
             try:
                 before=path.stat()
                 base.update(hash=sha256(path),size=before.st_size,mtime_ns=before.st_mtime_ns)
-                t,np,used,issues=extract_pdf(path,ocr,language,tesseract,cancelled)
+                def page_status(page,total,stage):
+                    progress(done,len(found),f"{stage} {page}/{total} · {path.name}")
+                t,np,used,issues=extract_pdf(path,ocr,language,tesseract,cancelled,page_status)
+                if cancelled(): raise InterruptedError("Scan cancelled")
                 after=path.stat()
                 if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
                     raise ValueError("File changed while scanning; scan again.")
@@ -214,13 +224,14 @@ class Catalog:
                 meta=classify("",path,profiles)
                 base["error"]=str(e)
             self.upsert(base|meta); done+=1
+            progress(done,len(found),f"Processed {path.name}")
         if not cancelled():
-            progress(done,len(found),"Checking exact and near duplicates...")
+            progress(done,0,"Checking exact and near duplicates…")
             self.refresh_duplicates(cancelled)
             if not cancelled():
-                progress(done,len(found),"Matching answer keys to question papers...")
-                self.refresh_pairs()
-        return {"found":len(found),"scanned":done,"errors":errors,"warnings":warnings}
+                progress(done,0,"Matching answer keys to question papers…")
+                self.refresh_pairs(cancelled)
+        return {"found":len(found),"scanned":done,"errors":errors,"warnings":warnings,"cancelled":bool(cancelled())}
 
     def refresh_duplicates(self,cancelled=lambda:False):
         papers=[p for p in self.all() if p["hash"] and not p["error"] and Path(p["path"]).is_file()]
@@ -260,12 +271,13 @@ class Catalog:
     def readable(p):
         return bool(p and not p["error"] and p["hash"] and Path(p["path"]).is_file())
 
-    def refresh_pairs(self):
+    def refresh_pairs(self,cancelled=lambda:False):
         """Persist conservative automatic matches; explicit manual links take priority."""
         rows=self.all()
         questions={p["id"]:p for p in rows if p["document_type"]==QUESTION_PAPER and self.readable(p)}
         updates=[]
         for p in rows:
+            if cancelled(): return
             if p["document_type"]!=ANSWER_KEY:
                 if p["paired_paper_id"] is not None or p["pair_note"]:
                     updates.append((None,"",p["id"]))
@@ -282,6 +294,7 @@ class Catalog:
             else:
                 candidates=[]
                 for q in questions.values():
+                    if cancelled(): return
                     ev=pair_evidence(p,q)
                     if ev: candidates.append((ev[0],ev[1],ev[2],q["id"]))
                 candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
@@ -298,7 +311,7 @@ class Catalog:
                         note=f"Match needs review ({ids})."
             if (p["paired_paper_id"],p["pair_note"])!=(linked,note):
                 updates.append((linked,note,p["id"]))
-        if updates:
+        if updates and not cancelled():
             with self.connect() as cx:
                 cx.executemany("UPDATE papers SET paired_paper_id=?,pair_note=? WHERE id=?",updates)
 
@@ -321,11 +334,45 @@ class Catalog:
                 p["paired_paper_id"]==paper_id and self.readable(p)]
 
     @staticmethod
-    def ready(p):
+    def is_known_other(p):
+        return (p.get("document_type")==OTHER and not p.get("error") and not p.get("confirmed")
+                and ("Non-PYQ document:" in p["notes"] or p.get("type_locked")))
+
+    @staticmethod
+    def review_reason(p):
+        if p["error"] or not p["hash"]: return "Read error"
         if p.get("document_type")==ANSWER_KEY:
-            return (not p["error"] and bool(p["hash"]) and p.get("paired_paper_id") is not None and
-                    p.get("pair_note","").startswith(("Automatic match:","Manually paired.")))
-        return not p["error"] and bool(p["hash"]) and (p["confirmed"] or (p["paper_like"] and p["subject"]!=UNKNOWN and p["year"]!=UNKNOWN and p["confidence"]>=65 and "Verify subject:" not in p["notes"] and "Multiple possible years" not in p["notes"]))
+            if p.get("paired_paper_id") is None or not p.get("pair_note","").startswith(("Automatic match:","Manually paired.")):
+                return "Unpaired key"
+            return ""
+        if p["confirmed"]: return ""
+        if Catalog.is_known_other(p): return "Other PDFs"
+        notes=p["notes"]
+        if "No text extracted" in notes: return "Needs OCR"
+        if not p["paper_like"]: return "Unclear type"
+        if "Multiple possible years" in notes: return "Conflicting years"
+        if p["year"] in ("",UNKNOWN): return "Missing year"
+        if p["subject"] in ("",UNKNOWN): return "Missing subject"
+        if "Verify subject:" in notes or "equally plausible" in notes: return "Unclear subject"
+        trusted=any(signal in notes for signal in ("Subject from labeled field.","Subject from matching profile.","Inferred subject:"))
+        if p["confidence"]<65 and not trusted: return "Limited evidence"
+        return ""
+
+    @staticmethod
+    def ready(p):
+        return not Catalog.review_reason(p)
+
+    @staticmethod
+    def status(p,rows):
+        if not Path(p["path"]).is_file(): return "Missing"
+        if p["error"]: return "Read error"
+        if p["moved"]: return "Organized"
+        if Catalog.is_known_other(p): return "Other PDFs"
+        if not Catalog.ready(p): return "Review"
+        if p["document_type"]==ANSWER_KEY:
+            q=rows.get(p["paired_paper_id"])
+            if not Catalog.readable(q) or not (q["moved"] or Catalog.ready(q)): return "Review"
+        return "Ready"
 
     def journal(self):
         with self.connect() as cx: return [dict(r) for r in cx.execute("SELECT * FROM journal ORDER BY id DESC")]

@@ -13,8 +13,11 @@ from .engine import (FIELDS, UNKNOWN, extract_pdf, parse_syllabus, tesseract_pat
                      QUESTION_PAPER, ANSWER_KEY, DOCUMENT_TYPES)
 from .store import Catalog
 from .exports import inventory, analysis_workbook, merge_pdfs
+from .progress import TaskProgress
+from . import __version__
 
-BG="#eef2f6"; WHITE="#ffffff"; INK="#183247"; MUTED="#617487"; NAV="#142b40"; ACCENT="#117c79"
+BG="#f2f5f9"; WHITE="#ffffff"; INK="#18253b"; MUTED="#65748a"; NAV="#111c2e"; ACCENT="#078478"
+LINE="#dce4ed"; NAV_ACTIVE="#203b50"; NAV_TEXT="#bac8d9"; NAV_DIM="#879ab1"
 
 def open_path(path):
     p=Path(path)
@@ -34,7 +37,7 @@ def table(parent, specs, height=12, selectmode="extended"):
     for name,label,width in specs:
         tree.heading(name,text=label,command=lambda n=name: sort_column(tree,n,False))
         tree.column(name,width=width,minwidth=45,stretch=False)
-    for tag,color in [("review","#fff2dd"),("duplicate","#e8f0fb"),("error","#fbe7e7"),("moved","#e6f4ee"),("missing","#efefef")]:
+    for tag,color in [("review","#fff3e2"),("duplicate","#eaf1ff"),("error","#fcebec"),("moved","#e4f5ef"),("missing","#edf0f4")]:
         tree.tag_configure(tag,background=color)
     return frame,tree
 
@@ -60,7 +63,7 @@ class VaultApp:
     def __init__(self,root,db=None):
         self.root=root; self.catalog=Catalog(db)
         self.root.title("PYQ Vault — Question paper workspace")
-        self.root.geometry("1300x820"); self.root.minsize(1100,700)
+        self.root.geometry(f"{min(1320,root.winfo_screenwidth()-40)}x{min(850,root.winfo_screenheight()-85)}"); self.root.minsize(1080,680)
         self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.close)
         self.busy=False; self.cancel_event=threading.Event(); self.events=queue.Queue()
         self.roots=[]; self.rows={}; self.analysis=None; self.current=""; self.task_done=None
@@ -69,7 +72,10 @@ class VaultApp:
         self.ocr=tk.BooleanVar(value=self.catalog.setting("ocr","1")=="1")
         self.language=tk.StringVar(value=self.catalog.setting("language","eng"))
         self.tesseract=tk.StringVar(value=self.catalog.setting("tesseract",tesseract_path()))
-        self.status=tk.StringVar(value="Ready")
+        self.status=tk.StringVar(value="Ready to scan")
+        self.progress_counts=tk.StringVar(value="")
+        self.progress_time=tk.StringVar(value="")
+        self.task_progress=None; self.progress_mode="determinate"
         self.build()
         self.root.after(100,self.poll)
         self.show("scan")
@@ -78,23 +84,32 @@ class VaultApp:
         s=ttk.Style(self.root); s.theme_use("clam")
         s.configure(".",font=("Segoe UI",10),background=BG,foreground=INK)
         s.configure("TFrame",background=BG); s.configure("White.TFrame",background=WHITE)
+        s.configure("Card.TFrame",background=WHITE,bordercolor=LINE,borderwidth=1,relief="solid")
         s.configure("TLabel",background=BG,foreground=INK)
         s.configure("White.TLabel",background=WHITE,foreground=INK)
         s.configure("Muted.TLabel",foreground=MUTED)
-        s.configure("Title.TLabel",font=("Segoe UI",22,"bold"),foreground=INK)
+        s.configure("Title.TLabel",font=("Segoe UI",24,"bold"),foreground=INK)
         s.configure("Lead.TLabel",font=("Segoe UI",10),foreground=MUTED)
         s.configure("Section.TLabel",font=("Segoe UI",12,"bold"))
-        s.configure("Stat.TLabel",font=("Segoe UI",21,"bold"),background=WHITE,foreground=INK)
-        s.configure("TButton",padding=(11,7),background="#e1e8ee",foreground=INK,borderwidth=0)
-        s.map("TButton",background=[("active","#d0dce5"),("disabled","#e6e9ec")])
-        s.configure("Accent.TButton",background=ACCENT,foreground=WHITE,font=("Segoe UI",10,"bold"))
-        s.map("Accent.TButton",background=[("active","#096c68"),("disabled","#9bb9b8")],foreground=[("disabled","#ecf5f5")])
-        s.configure("Treeview",rowheight=30,background=WHITE,fieldbackground=WHITE,foreground=INK,borderwidth=0)
-        s.configure("Treeview.Heading",background="#dce5ed",foreground=INK,font=("Segoe UI",9,"bold"),padding=7,relief="flat")
-        s.map("Treeview",background=[("selected","#1a706e")],foreground=[("selected",WHITE)])
+        s.configure("CardTitle.TLabel",background=WHITE,foreground=INK,font=("Segoe UI",12,"bold"))
+        s.configure("CardMuted.TLabel",background=WHITE,foreground=MUTED,font=("Segoe UI",9))
+        for name,color in [("Indexed",INK),("Ready",ACCENT),("Review","#a45b08"),("Other",MUTED),("Duplicate","#3769aa"),("Organized","#087469")]:
+            s.configure(name+".Stat.TLabel",font=("Segoe UI",26,"bold"),background=WHITE,foreground=color)
+        s.configure("TButton",padding=(11,7),background="#e8edf4",foreground=INK,borderwidth=0,
+                    focusthickness=1,focuscolor="#9fb4c9",relief="flat")
+        s.map("TButton",background=[("disabled","#e9edf2"),("pressed","#c9d5e2"),("active","#dce6f0")],
+              foreground=[("disabled","#97a3b3")])
+        s.configure("Accent.TButton",background=ACCENT,foreground=WHITE,font=("Segoe UI",10,"bold"),padding=(15,8))
+        s.map("Accent.TButton",background=[("disabled","#9dbdb9"),("pressed","#075d55"),("active","#076d63")],foreground=[("disabled","#eef8f6")])
+        s.configure("Treeview",rowheight=32,background=WHITE,fieldbackground=WHITE,foreground=INK,borderwidth=0)
+        s.configure("Treeview.Heading",background="#e6edf5",foreground="#34445d",font=("Segoe UI",9,"bold"),padding=8,relief="flat")
+        s.map("Treeview",background=[("selected","#146d68")],foreground=[("selected",WHITE)])
         s.configure("TNotebook",background=BG,borderwidth=0); s.configure("TNotebook.Tab",padding=(12,8))
-        s.configure("TEntry",padding=6,fieldbackground=WHITE)
-        s.configure("TCombobox",padding=5,fieldbackground=WHITE)
+        s.map("TNotebook.Tab",background=[("selected",WHITE),("active","#e2e9f1")])
+        s.configure("TEntry",padding=6,fieldbackground=WHITE,bordercolor=LINE,lightcolor=WHITE,darkcolor=WHITE)
+        s.configure("TCombobox",padding=5,fieldbackground=WHITE,bordercolor=LINE,arrowcolor=MUTED)
+        s.configure("Vault.Horizontal.TProgressbar",background=ACCENT,troughcolor="#dce6ed",bordercolor="#dce6ed",
+                    lightcolor=ACCENT,darkcolor=ACCENT,thickness=12,borderwidth=0)
 
     def button(self,par,text,fn,accent=False,**pack):
         b=ttk.Button(par,text=text,command=fn,style="Accent.TButton" if accent else "TButton")
@@ -102,21 +117,39 @@ class VaultApp:
 
     def build(self):
         outer=ttk.Frame(self.root); outer.pack(fill="both",expand=True)
-        sidebar=tk.Frame(outer,bg=NAV,width=205); sidebar.pack(side="left",fill="y"); sidebar.pack_propagate(False)
-        tk.Label(sidebar,text="PYQ VAULT",bg=NAV,fg=WHITE,font=("Segoe UI",20,"bold"),anchor="w").pack(fill="x",padx=18,pady=(27,2))
-        tk.Label(sidebar,text="Question paper workspace",bg=NAV,fg="#aebfce",font=("Segoe UI",9),anchor="w").pack(fill="x",padx=19,pady=(0,27))
-        self.nav={}
+        sidebar=tk.Frame(outer,bg=NAV,width=220); sidebar.pack(side="left",fill="y"); sidebar.pack_propagate(False)
+        brand=tk.Frame(sidebar,bg=NAV); brand.pack(fill="x",padx=15,pady=(26,27))
+        logo=tk.Canvas(brand,width=40,height=40,bg=NAV,highlightthickness=0); logo.pack(side="left")
+        logo.create_rectangle(2,2,38,38,fill=ACCENT,outline="")
+        logo.create_rectangle(12,9,28,31,fill="#e7fcf8",outline="")
+        logo.create_line(16,15,24,15,fill=ACCENT,width=2)
+        logo.create_line(16,20,24,20,fill=ACCENT,width=2)
+        logo.create_line(16,25,21,25,fill=ACCENT,width=2)
+        brand_text=tk.Frame(brand,bg=NAV); brand_text.pack(side="left",padx=9)
+        tk.Label(brand_text,text="PYQ Vault",bg=NAV,fg=WHITE,font=("Segoe UI",16,"bold"),anchor="w").pack(anchor="w")
+        tk.Label(brand_text,text=f"Study library  ·  v{__version__}",bg=NAV,fg=NAV_DIM,font=("Segoe UI",8),anchor="w").pack(anchor="w")
+        self.nav={}; self.nav_marks={}
         for k,t in [("scan","Scan folders"),("papers","Paper library"),("profiles","Syllabus profiles"),("analysis","PYQ analysis"),("history","Move history")]:
-            b=tk.Button(sidebar,text=t,anchor="w",font=("Segoe UI",11),bg=NAV,fg="#dbe6ed",activebackground="#25485e",activeforeground=WHITE,relief="flat",bd=0,padx=18,pady=13,command=lambda x=k:self.show(x))
-            b.pack(fill="x",padx=8,pady=3); self.nav[k]=b
-        tk.Label(sidebar,text="LOCAL STORAGE\nNo uploads or cloud AI",justify="left",bg=NAV,fg="#aebfce",font=("Segoe UI",9),anchor="w").pack(side="bottom",fill="x",padx=18,pady=22)
+            nav_row=tk.Frame(sidebar,bg=NAV); nav_row.pack(fill="x",padx=8,pady=3)
+            mark=tk.Frame(nav_row,bg=NAV,width=3); mark.pack(side="left",fill="y"); self.nav_marks[k]=mark
+            b=tk.Button(nav_row,text=t,anchor="w",font=("Segoe UI",11),bg=NAV,fg=NAV_TEXT,activebackground=NAV_ACTIVE,activeforeground=WHITE,relief="flat",bd=0,padx=14,pady=12,cursor="hand2",command=lambda x=k:self.show(x))
+            b.pack(side="left",fill="x",expand=True); self.nav[k]=b
+        tk.Label(sidebar,text="●  Local & offline",bg=NAV,fg="#86d8c5",font=("Segoe UI",10,"bold"),anchor="w").pack(side="bottom",fill="x",padx=18,pady=(0,22))
         main=ttk.Frame(outer); main.pack(side="left",fill="both",expand=True)
-        self.content=ttk.Frame(main,padding=(23,18)); self.content.pack(fill="both",expand=True)
-        bottom=tk.Frame(main,bg="#dce5ed"); bottom.pack(fill="x",side="bottom")
-        self.progress=ttk.Progressbar(bottom,length=180,mode="determinate")
-        self.progress.pack(side="right",padx=10,pady=8)
-        self.cancel_button=ttk.Button(bottom,text="Cancel scan",command=lambda:self.cancel_event.set(),state="disabled"); self.cancel_button.pack(side="right",padx=5,pady=5)
-        tk.Label(bottom,textvariable=self.status,bg="#dce5ed",fg=INK,font=("Segoe UI",9),anchor="w",wraplength=650).pack(side="left",fill="x",expand=True,padx=12,pady=8)
+        # Reserve a dedicated grid row for progress before laying out the content.
+        # It cannot be squeezed off-screen by a large scan/library panel.
+        main.grid_columnconfigure(0,weight=1); main.grid_rowconfigure(0,weight=1)
+        self.content=ttk.Frame(main,padding=(22,15)); self.content.grid(row=0,column=0,sticky="nsew")
+        self.progress_panel=tk.Frame(main,bg=WHITE,highlightbackground=LINE,highlightthickness=1)
+        self.progress_panel.grid(row=1,column=0,sticky="ew",padx=22,pady=(0,12))
+        bottom=self.progress_panel; bottom.grid_columnconfigure(0,weight=1)
+        tk.Label(bottom,textvariable=self.status,bg=WHITE,fg=INK,font=("Segoe UI",10,"bold"),anchor="w",width=1).grid(row=0,column=0,sticky="ew",padx=(12,8),pady=(9,3))
+        tk.Label(bottom,textvariable=self.progress_counts,bg=WHITE,fg=ACCENT,font=("Segoe UI",9,"bold"),anchor="e").grid(row=0,column=1,sticky="e",padx=(0,12),pady=(9,3))
+        self.progress=ttk.Progressbar(bottom,style="Vault.Horizontal.TProgressbar",mode="determinate",maximum=100)
+        self.progress.grid(row=1,column=0,columnspan=2,sticky="ew",padx=12,pady=(3,3))
+        self.cancel_button=ttk.Button(bottom,text="Cancel scan",command=self.cancel_scan,state="disabled")
+        self.cancel_button.grid(row=2,column=1,sticky="e",padx=(0,12),pady=(0,8))
+        tk.Label(bottom,textvariable=self.progress_time,bg=WHITE,fg=MUTED,font=("Segoe UI",9),anchor="w").grid(row=2,column=0,sticky="ew",padx=12,pady=(0,8))
         self.views={}
         for k,title,subtitle in [
             ("scan","Scan folders","Find PDFs in multiple folders and review every proposed move."),
@@ -127,15 +160,16 @@ class VaultApp:
         ]:
             f=ttk.Frame(self.content)
             ttk.Label(f,text=title,style="Title.TLabel").pack(anchor="w")
-            ttk.Label(f,text=subtitle,style="Lead.TLabel").pack(anchor="w",pady=(1,15))
+            ttk.Label(f,text=subtitle,style="Lead.TLabel").pack(anchor="w",pady=(1,12))
             self.views[k]=f
         self.build_scan(); self.build_papers(); self.build_profiles(); self.build_analysis(); self.build_history()
 
-    def show(self,key):
-        if self.current: self.views[self.current].pack_forget(); self.nav[self.current].config(bg=NAV,fg="#dbe6ed")
-        self.current=key; self.nav[key].configure(bg="#285267",fg=WHITE)
+    def show(self,key,refresh_pairs=True):
+        if self.current:
+            self.views[self.current].pack_forget(); self.nav[self.current].config(bg=NAV,fg=NAV_TEXT); self.nav_marks[self.current].config(bg=NAV)
+        self.current=key; self.nav[key].configure(bg=NAV_ACTIVE,fg=WHITE); self.nav_marks[key].configure(bg=ACCENT)
         self.views[key].pack(fill="both",expand=True)
-        if key=="papers": self.refresh_papers()
+        if key=="papers": self.refresh_papers(refresh_pairs=refresh_pairs)
         elif key=="profiles": self.refresh_profiles()
         elif key=="history": self.refresh_history()
         elif key=="scan": self.refresh_stats()
@@ -147,31 +181,53 @@ class VaultApp:
         return True
 
     def error(self,e): messagebox.showerror("PYQ Vault",str(e),parent=self.root)
-    def task(self,title,work,done,cancellable=False):
+    def task(self,title,work,done,cancellable=False,scan=False):
         if not self.guard(): return
         self.busy=True; self.cancel_event.clear(); self.task_done=done
         self.cancel_button.configure(state="normal" if cancellable else "disabled")
-        self.progress.configure(value=0,maximum=100); self.status.set(title)
-        def report(i,n,s): self.events.put(("progress",(i,n,s)))
+        self.task_progress=TaskProgress.begin(title,scan=scan)
+        self.scan_button.configure(state="disabled")
+        self.render_progress()
+        def report(i,n,s):
+            from time import monotonic
+            self.events.put(("progress",(i,n,s,monotonic())))
         def run():
             try: self.events.put(("done",work(report)))
             except Exception as e: self.events.put(("error",str(e)))
         threading.Thread(target=run,daemon=True).start()
+    def cancel_scan(self):
+        if not self.busy or not self.task_progress: return
+        self.cancel_event.set(); self.task_progress.cancel()
+        self.cancel_button.configure(state="disabled")
+        self.render_progress()
+    def render_progress(self):
+        state=self.task_progress
+        if state is None: return
+        mode="indeterminate" if state.active and state.indeterminate else "determinate"
+        if mode!=self.progress_mode:
+            self.progress.stop(); self.progress.configure(mode=mode,value=0,maximum=100)
+            self.progress_mode=mode
+            if mode=="indeterminate": self.progress.start(15)
+        if mode=="determinate": self.progress.configure(value=state.percent if state.total is not None else (100 if state.outcome=="Complete" else 0))
+        self.status.set(state.status if len(state.status)<=72 else state.status[:44]+"…"+state.status[-25:])
+        self.progress_counts.set(state.counts)
+        self.progress_time.set(state.timing())
     def poll(self):
         try:
             while True:
                 kind,payload=self.events.get_nowait()
                 if kind=="progress":
-                    i,n,s=payload; self.progress.configure(maximum=max(1,n),value=i)
-                    self.status.set(f"{i}/{n}  •  {str(s)[-110:]}")
+                    self.task_progress.update(*payload)
                 else:
-                    self.busy=False; self.cancel_button.configure(state="disabled"); self.progress.configure(value=0)
-                    self.status.set("Ready")
+                    self.task_progress.finish(payload,error=kind=="error")
+                    self.busy=False; self.cancel_button.configure(state="disabled"); self.scan_button.configure(state="normal")
+                    self.render_progress()
                     if kind=="error": self.error(payload)
                     else:
                         try: self.task_done(payload)
                         except Exception as e: self.error(e)
         except queue.Empty: pass
+        if self.busy: self.render_progress()
         self.root.after(100,self.poll)
     def close(self):
         if self.busy:
@@ -181,49 +237,54 @@ class VaultApp:
     # Scan workspace
     def build_scan(self):
         f=self.views["scan"]
-        stats=ttk.Frame(f); stats.pack(fill="x",pady=(0,14))
+        actions=ttk.Frame(f); actions.pack(side="bottom",fill="x",pady=(4,0))
+        self.issue_label=tk.StringVar()
+        self.scan_button=self.button(actions,"Scan PDFs",self.scan,True,side="left")
+        self.button(actions,"Open catalog",lambda:self.show("papers"),side="left",padx=8)
+        ttk.Label(actions,textvariable=self.issue_label,style="Muted.TLabel").pack(side="left",padx=4)
+        self.button(actions,"Open data folder",lambda:self.safe_open(self.catalog.db.parent),side="right")
+        stats=ttk.Frame(f); stats.pack(fill="x",pady=(0,12))
         self.stats={}
-        for label in ("Indexed PDFs","Needs review","Duplicate candidates","Organized"):
-            card=ttk.Frame(stats,style="White.TFrame",padding=14); card.pack(side="left",fill="x",expand=True,padx=(0,8))
+        for col,(label,style) in enumerate((("Indexed","Indexed"),("Ready","Ready"),("Needs review","Review"),("Other PDFs","Other"),("Duplicates","Duplicate"),("Organized","Organized"))):
+            stats.columnconfigure(col,weight=1,uniform="stats")
+            card=ttk.Frame(stats,style="Card.TFrame",padding=(12,8)); card.grid(row=0,column=col,sticky="nsew",padx=(0,6) if col<5 else 0)
             v=tk.StringVar(value="0"); self.stats[label]=v
-            ttk.Label(card,textvariable=v,style="Stat.TLabel").pack(anchor="w")
-            ttk.Label(card,text=label,style="White.TLabel").pack(anchor="w")
-        src=ttk.Frame(f,style="White.TFrame",padding=14); src.pack(fill="both",expand=True,pady=(0,12))
-        r=ttk.Frame(src,style="White.TFrame"); r.pack(fill="x")
-        ttk.Label(r,text="Input folders",style="White.TLabel",font=("Segoe UI",12,"bold")).pack(side="left")
-        self.button(r,"Add folder",self.add_root,True,side="right",padx=3)
-        self.button(r,"Remove",self.remove_root,side="right",padx=3)
-        frm,self.rootlist=table(src,[("folder","Folder (subfolders scanned recursively)",780)],height=4)
-        frm.pack(fill="both",expand=True,pady=(8,2))
-        dst=ttk.Frame(f,style="White.TFrame",padding=14); dst.pack(fill="x",pady=(0,12))
-        ttk.Label(dst,text="Destination library",style="White.TLabel",font=("Segoe UI",12,"bold")).pack(anchor="w",pady=(0,7))
-        line=ttk.Frame(dst,style="White.TFrame"); line.pack(fill="x")
-        ttk.Entry(line,textvariable=self.destination).pack(side="left",fill="x",expand=True,padx=(0,8))
-        self.button(line,"Browse",self.choose_dest,side="right")
-        ttk.Label(dst,text="Institution  /  Program  /  Semester  /  Subject  /  Code – Subject – Year – Session – Exam.pdf",style="White.TLabel",wraplength=820).pack(anchor="w",pady=(6,0))
-        panel=ttk.Frame(f,style="White.TFrame",padding=14); panel.pack(fill="x",pady=(0,12))
+            ttk.Label(card,text=label,style="CardMuted.TLabel").pack(anchor="w")
+            ttk.Label(card,textvariable=v,style=style+".Stat.TLabel").pack(anchor="w",pady=(1,0))
+        # Allocate the fixed settings panels from the bottom before the expandable source list.
+        panel=ttk.Frame(f,style="Card.TFrame",padding=(12,9)); panel.pack(side="bottom",fill="x",pady=(0,10))
         r=ttk.Frame(panel,style="White.TFrame"); r.pack(fill="x")
-        ttk.Checkbutton(r,text="OCR image-only / sparse-text pages",variable=self.ocr).pack(side="left")
+        ttk.Label(r,text="OCR settings",style="CardTitle.TLabel").pack(side="left",padx=(0,12))
+        ttk.Checkbutton(r,text="Read image-only pages",variable=self.ocr).pack(side="left")
         ttk.Label(r,text="OCR language:",style="White.TLabel").pack(side="left",padx=(20,5))
         ttk.Entry(r,textvariable=self.language,width=13).pack(side="left")
         r=ttk.Frame(panel,style="White.TFrame"); r.pack(fill="x",pady=(8,0))
         ttk.Label(r,text="Tesseract executable:",style="White.TLabel").pack(side="left",padx=(0,6))
         ttk.Entry(r,textvariable=self.tesseract).pack(side="left",fill="x",expand=True)
         self.button(r,"Locate",self.choose_tesseract,side="right",padx=(6,0))
-        ttk.Label(panel,text="Optional OCR engine. Digital PDFs can be scanned without Tesseract.",style="White.TLabel").pack(anchor="w",pady=(7,0))
-        r=ttk.Frame(f); r.pack(fill="x")
-        self.button(r,"Scan PDFs",self.scan,True,side="left")
-        self.button(r,"Open catalog",lambda:self.show("papers"),side="left",padx=8)
-        self.button(r,"Open data folder",lambda:self.safe_open(self.catalog.db.parent),side="right")
+        ttk.Label(panel,text="Tesseract runs only on pages with insufficient extractable text.",style="CardMuted.TLabel").pack(anchor="w",pady=(5,0))
+        dst=ttk.Frame(f,style="Card.TFrame",padding=(12,9)); dst.pack(side="bottom",fill="x",pady=(0,10))
+        ttk.Label(dst,text="Destination library",style="CardTitle.TLabel").pack(anchor="w",pady=(0,6))
+        line=ttk.Frame(dst,style="White.TFrame"); line.pack(fill="x")
+        ttk.Entry(line,textvariable=self.destination).pack(side="left",fill="x",expand=True,padx=(0,8))
+        self.button(line,"Browse",self.choose_dest,side="right")
+        ttk.Label(dst,text="Institution  /  Program  /  Semester  /  Subject  /  Exam PDF + answer key",style="CardMuted.TLabel").pack(anchor="w",pady=(5,0))
+        src=ttk.Frame(f,style="Card.TFrame",padding=(12,9)); src.pack(fill="both",expand=True,pady=(0,10))
+        r=ttk.Frame(src,style="White.TFrame"); r.pack(fill="x")
+        ttk.Label(r,text="Input folders",style="CardTitle.TLabel").pack(side="left")
+        self.button(r,"Add folder",self.add_root,True,side="right",padx=(6,0))
+        self.button(r,"Remove",self.remove_root,side="right")
+        frm,self.rootlist=table(src,[("folder","Folder · includes subfolders",580)],height=3)
+        self.rootlist.column("folder",stretch=True)
+        frm.pack(fill="both",expand=True,pady=(7,1))
     def refresh_stats(self):
         papers=self.catalog.all()
         by_id={p["id"]:p for p in papers}
-        def ready(p):
-            if not self.catalog.ready(p): return False
-            if p["document_type"]!=ANSWER_KEY: return True
-            q=by_id.get(p["paired_paper_id"])
-            return self.catalog.readable(q) and (q["moved"] or self.catalog.ready(q))
-        vals=[len(papers),sum(not ready(p) for p in papers),sum(bool(p["duplicate"]) for p in papers),sum(bool(p["moved"]) for p in papers)]
+        states=[self.catalog.status(p,by_id) for p in papers]
+        vals=[len(papers),states.count("Ready"),states.count("Review"),states.count("Other PDFs"),
+              sum(bool(p["duplicate"]) for p in papers),states.count("Organized")]
+        issues=states.count("Missing")+states.count("Read error")
+        self.issue_label.set(f"{issues} missing or unreadable" if issues else "")
         for v,n in zip(self.stats.values(),vals): v.set(str(n))
     def add_root(self):
         if not self.guard(): return
@@ -252,11 +313,13 @@ class VaultApp:
             ocr=False
         for k,v in [("destination",dest),("ocr",int(self.ocr.get())),("language",lang),("tesseract",exe)]: self.catalog.set_setting(k,v)
         def done(r):
-            self.refresh_stats(); self.show("papers")
+            self.refresh_stats()
+            self.show("scan" if r.get("cancelled") else "papers",refresh_pairs=False)
             msg=f'Scanned {r["scanned"]} of {r["found"]} PDFs. {r["errors"]} read errors.\nNo PDF files were moved.'
+            if r.get("cancelled"): msg+="\nScan cancelled. Completed records were kept."
             if r["warnings"]: msg+="\n\nFolder warnings:\n"+"\n".join(r["warnings"][:12])
-            messagebox.showinfo("Scan complete",msg,parent=self.root)
-        self.task("Finding PDFs...",lambda report:self.catalog.scan(roots,dest or None,ocr,lang,exe or None,report,self.cancel_event.is_set),done,True)
+            messagebox.showinfo("Scan cancelled" if r.get("cancelled") else "Scan complete",msg,parent=self.root)
+        self.task("Finding PDFs…",lambda report:self.catalog.scan(roots,dest or None,ocr,lang,exe or None,report,self.cancel_event.is_set),done,True,scan=True)
 
     # Catalog workspace
     def build_papers(self):
@@ -269,7 +332,7 @@ class VaultApp:
         self.subject_combo=ttk.Combobox(line,textvariable=self.subject_filter,state="readonly",width=22)
         self.subject_combo.pack(side="left",padx=3)
         self.sem_combo=ttk.Combobox(line,textvariable=self.sem_filter,state="readonly",width=14); self.sem_combo.pack(side="left",padx=3)
-        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=15,values=["All","Ready","Review","Duplicates","Organized","Read error","Missing","No answer key","Unpaired keys"]).pack(side="left")
+        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=18,values=["All","Ready","Review","Duplicates","Organized","Other PDFs","Read error","Missing","No answer key","Unpaired keys","Needs OCR","Unclear type","Conflicting years","Missing year","Missing subject","Unclear subject","Limited evidence","Unpaired key","Check linked paper"]).pack(side="left")
         for var in (self.search,self.subject_filter,self.sem_filter,self.status_filter,self.type_filter):
             var.trace_add("write",lambda *x:self.render_papers() if self.current=="papers" else None)
         r=ttk.Frame(f); r.pack(fill="x",pady=(0,8))
@@ -284,30 +347,48 @@ class VaultApp:
         self.button(r,"Pair answer key",self.pair_selected,side="left",padx=5)
         self.button(r,"Open linked paper",self.open_linked_paper,side="left")
         ttk.Combobox(r,textvariable=self.type_filter,state="readonly",width=19,values=["All types",*DOCUMENT_TYPES]).pack(side="right")
-        ttk.Label(r,text="Document type").pack(side="right",padx=5)
-        specs=[("id","ID",50),("status","Status",100),("kind","Type",104),("pair","Answer key / pair",130),("subject","Subject",183),("code","Code",77),("semester","Sem",60),("year","Year",69),("exam","Exam",110),("set","Set",65),("confidence","Score",65),("duplicate","Duplicates",135),("file","File",270),("institution","Institution",180),("program","Program",150)]
-        frm,self.papertree=table(f,specs,height=12); frm.pack(fill="both",expand=True)
+        self.button(r,"Review groups",self.review_groups,side="left",padx=5)
+        specs=[("id","ID",50),("status","Status",105),("reason","Review reason",150),("kind","Type",104),("pair","Answer key / pair",130),("subject","Subject",183),("code","Code",77),("semester","Sem",60),("year","Year",69),("exam","Exam",110),("set","Set",65),("confidence","Score",65),("duplicate","Duplicates",135),("file","File",270),("institution","Institution",180),("program","Program",150)]
+        frm,self.papertree=table(f,specs,height=5); frm.pack(fill="both",expand=True)
         self.papertree.bind("<<TreeviewSelect>>",lambda e:self.selected_details())
         self.papertree.bind("<Double-1>",lambda e:self.edit_selected())
         self.paper_count=tk.StringVar(); ttk.Label(f,textvariable=self.paper_count,style="Muted.TLabel").pack(anchor="w",pady=(5,6))
         bottom=ttk.Frame(f,style="White.TFrame",padding=8); bottom.pack(fill="both")
         ttk.Label(bottom,text="Selected paper details and extracted text",style="White.TLabel",font=("Segoe UI",11,"bold")).pack(anchor="w",padx=7)
-        preview,self.details=text_box(bottom,height=9); preview.pack(fill="both",expand=True); self.details.config(state="disabled")
-        r=ttk.Frame(f); r.pack(fill="x",pady=(8,0))
+        preview,self.details=text_box(bottom,height=4); preview.pack(fill="both",expand=True); self.details.config(state="disabled")
+        r=ttk.Frame(f); r.pack(side="bottom",before=frm,fill="x",pady=(8,0))
         self.button(r,"Bulk edit",self.bulk_edit,side="left")
         self.button(r,"Reclassify unverified",self.reclassify,side="left",padx=6)
         self.button(r,"Remove missing records",self.remove_missing,side="left",padx=6)
         self.button(r,"Analyze selected / visible",self.analyze_from_papers,side="right")
     def paper_status(self,p):
-        if not Path(p["path"]).is_file(): return "Missing"
-        if p["error"]: return "Read error"
-        if p["moved"]: return "Organized"
-        if p["document_type"]==ANSWER_KEY:
-            q=self.rows.get(p["paired_paper_id"])
-            if not self.catalog.readable(q) or not(q["moved"] or self.catalog.ready(q)): return "Review"
-        return "Ready" if self.catalog.ready(p) else "Review"
-    def refresh_papers(self):
-        if not self.busy: self.catalog.refresh_pairs()
+        return self.catalog.status(p,self.rows)
+
+    def review_group(self,p):
+        if self.paper_status(p)!="Review": return ""
+        return self.catalog.review_reason(p) or "Check linked paper"
+
+    def review_groups(self):
+        from collections import Counter
+        counts=Counter(filter(None,(self.review_group(p) for p in self.rows.values())))
+        if not counts: return messagebox.showinfo("Review","No PDFs need review.",parent=self.root)
+        dlg=tk.Toplevel(self.root)
+        dlg.title("Review by reason")
+        dlg.transient(self.root)
+        box=ttk.Frame(dlg,padding=18); box.pack(fill="both",expand=True)
+        ttk.Label(box,text="Review by reason",style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box,text="Choose a group to filter the library. Select related rows to bulk edit.",style="Muted.TLabel").pack(pady=9)
+        def choose(reason):
+            dlg.destroy()
+            self.search.set(""); self.sem_filter.set("All semesters")
+            self.subject_filter.set("All subjects"); self.type_filter.set("All types")
+            self.status_filter.set(reason)
+            self.papertree.selection_set([])
+        for reason,count in counts.most_common():
+            self.button(box,f"{reason}   ·   {count}",lambda r=reason:choose(r),fill="x",pady=2)
+
+    def refresh_papers(self,refresh_pairs=True):
+        if refresh_pairs and not self.busy: self.catalog.refresh_pairs()
         self.rows={p["id"]:p for p in self.catalog.all()}
         self.keys_by_paper={}
         for p in self.rows.values():
@@ -337,7 +418,7 @@ class VaultApp:
             if status=="Duplicates" and not p["duplicate"]: continue
             if status=="No answer key" and (p["document_type"]!=QUESTION_PAPER or self.keys_by_paper.get(id)): continue
             if status=="Unpaired keys" and (p["document_type"]!=ANSWER_KEY or self.catalog.ready(p)): continue
-            if status not in ("All","Duplicates","No answer key","Unpaired keys") and s!=status: continue
+            if status not in ("All","Duplicates","No answer key","Unpaired keys") and s!=status and self.review_group(p)!=status: continue
             if query:
                 haystack=" ".join(str(v) for v in p.values()).casefold()
                 if not all(term in haystack for term in query.split()): continue
@@ -348,7 +429,7 @@ class VaultApp:
             elif p["document_type"]==ANSWER_KEY:
                 pair=f'Paper #{p["paired_paper_id"]}' if self.catalog.ready(p) else "Review pairing"
                 if q and q["moved"] and p["moved"] and Path(q["path"]).parent!=Path(p["path"]).parent: pair+=" (elsewhere)"
-            self.papertree.insert("","end",iid=str(id),values=(id,s,p["document_type"],pair,p["subject"],p["code"],p["semester"],p["year"],p["exam"],p["paper_set"],p["confidence"],p["duplicate"] or "—",Path(p["path"]).name,p["institution"],p["program"]),tags=(tag,))
+            self.papertree.insert("","end",iid=str(id),values=(id,s,self.review_group(p) or "—",p["document_type"],pair,p["subject"],p["code"],p["semester"],p["year"],p["exam"],p["paper_set"],p["confidence"],p["duplicate"] or "—",Path(p["path"]).name,p["institution"],p["program"]),tags=(tag,))
         self.papertree.selection_set([i for i in selection if self.papertree.exists(i)])
         self.paper_count.set(f'{len(self.papertree.get_children())} visible  •  {len(self.rows)} total  •  Ctrl/Shift-click to select multiple PDFs')
         self.selected_details()
@@ -551,7 +632,11 @@ class VaultApp:
             self.task("Merging PDFs...",lambda report:merge_pdfs(paths,path),lambda _:messagebox.showinfo("Merged",path,parent=self.root))
     def reclassify(self):
         if not self.guard(): return
-        self.task("Matching profiles...",lambda report:self.catalog.resuggest(),lambda n:(self.refresh_papers(),messagebox.showinfo("Updated",f"{n} unverified records reclassified.",parent=self.root)))
+        def done(n):
+            self.refresh_papers(refresh_pairs=False)
+            self.refresh_stats()
+            messagebox.showinfo("Updated",f"{n} unverified records reclassified. {self.stats['Ready'].get()} ready, {self.stats['Needs review'].get()} need review. No files moved.",parent=self.root)
+        self.task("Reclassifying cached text…",lambda report:self.catalog.resuggest(progress=report),done)
     def remove_missing(self):
         if not self.guard(): return
         if messagebox.askyesno("Clean catalog","Remove missing-file records without move history? This does not delete PDFs.",parent=self.root):
@@ -761,7 +846,7 @@ class VaultApp:
         self.button(line,"Undo selected batch",self.undo_selected,True,side="left")
         self.button(line,"Reconcile interrupted moves",self.reconcile,side="left",padx=6)
         self.button(line,"Refresh",self.refresh_history,side="right")
-        frm,self.historytree=table(f,[("id","ID",50),("batch","Batch",100),("kind","Action",75),("status","Status",100),("created","UTC time",170),("source","From",350),("target","To",350)],height=14,selectmode="browse")
+        frm,self.historytree=table(f,[("id","ID",50),("batch","Batch",100),("kind","Action",75),("status","Status",105),("reason","Review reason",150),("created","UTC time",170),("source","From",350),("target","To",350)],height=14,selectmode="browse")
         frm.pack(fill="both",expand=True)
         self.historytree.bind("<<TreeviewSelect>>",lambda e:self.history_details())
         panel=ttk.Frame(f,style="White.TFrame",padding=10); panel.pack(fill="both",pady=(10,0))
