@@ -36,7 +36,7 @@ def sheet(wb,name,headers,rows,widths=None):
 
 def inventory(path,papers):
     wb=Workbook(); wb.remove(wb.active)
-    keys=["id",*FIELDS,"pages","confidence","confirmed","paper_like","ocr","duplicate","error","notes","moved","path","hash"]
+    keys=["id",*FIELDS,"document_type","paired_paper_id","pair_mode","pair_note","pages","confidence","confirmed","paper_like","ocr","duplicate","error","notes","moved","path","hash"]
     sheet(wb,"PDF inventory",[k.replace("_"," ").title() for k in keys],([p.get(k) for k in keys] for p in papers))
     wb.save(path)
 

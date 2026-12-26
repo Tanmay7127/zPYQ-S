@@ -14,7 +14,10 @@ import fitz
 
 UNKNOWN = "Unknown"
 MAX_YEAR = 2100
-FIELDS = ("institution", "program", "semester", "subject", "code", "year", "session", "exam", "pattern")
+FIELDS = ("institution", "program", "semester", "subject", "code", "year", "session", "exam", "pattern", "paper_set")
+QUESTION_PAPER, ANSWER_KEY, OTHER = "Question paper", "Answer key", "Other"
+DOCUMENT_TYPES = (QUESTION_PAPER, ANSWER_KEY, OTHER)
+KEY_MARKERS = r"answer\s*keys?|model\s+(?:answers?|solutions?)|suggested\s+answers?|marking\s+schemes?|answer\s+schemes?|worked\s+solutions?|solutions?\s+manuals?|solved\s+papers?|official\s+solutions?|solution\s+keys?"
 STOP = set("a an the in on of to for from with and or by as is are was were be been it its this that these those what which why how state define explain describe discuss write list short note question answer marks following any each given using show find calculate".split())
 
 def sha256(path):
@@ -47,8 +50,106 @@ def destination(root, paper):
     """One folder layout, using only sanitized single path components."""
     get = lambda k: safe_component(paper.get(k))
     folder = Path(root) / get("institution") / get("program") / ("Semester " + get("semester")) / get("subject")
-    name = " - ".join([get("code"),get("subject"),get("year"),get("session"),get("exam")])
-    return folder / (safe_component(name, 150) + ".pdf")
+    parts = [get("code"),get("subject"),get("year"),get("session"),get("exam")]
+    if paper.get("paper_set", UNKNOWN) not in ("", UNKNOWN): parts.append("Set " + get("paper_set"))
+    name = safe_component(" - ".join(parts), 150)
+    suffix = {QUESTION_PAPER:" - Question Paper",ANSWER_KEY:" - Answer Key"}.get(paper.get("document_type"),"")
+    return folder / (name + suffix + ".pdf")
+
+def answer_destination(paper_path):
+    """Preserve the actual question-paper stem, including any collision suffix."""
+    p = Path(paper_path)
+    stem = re.sub(r" - Question Paper$", "", p.stem, flags=re.I)
+    return p.with_name(stem + " - Answer Key.pdf")
+
+def document_kind(text, path, looks_paper=False):
+    """Use explicit headings or filename labels, not mentions in question instructions."""
+    filename = norm(Path(path).stem)
+    header = [norm(l) for l in text.splitlines() if l.strip()][:30]
+    marker = r"(?:" + KEY_MARKERS + r"|solutions|answers)"
+    if re.search(r"\b(?:" + KEY_MARKERS + r")\b", filename) or re.search(r"\b(?:solutions?|answers|ak)$", filename):
+        return ANSWER_KEY
+    if any(re.match(r"^(?:(?:official|provisional|final|revised|exam|examination|question paper)\s+)*" + marker + r"\b", line)
+           and not re.match(r"^(?:answers?|solutions?)\s+(?:any|all|the following|to be|must|should|are)\b",line)
+           for line in header):
+        return ANSWER_KEY
+    if any(len(line.split())<=14 and re.search(r"\b(?:" + KEY_MARKERS + r")$",line)
+           and not re.match(r"^(?:do not|refer|see|check|use|write|attach|submit|compare|explain)\b",line)
+           for line in header[:15]):
+        return ANSWER_KEY
+    if any(re.match(r"^(?:syllabus|course outline|lecture notes)\b", line) for line in header):
+        return OTHER
+    return QUESTION_PAPER if looks_paper else OTHER
+
+def detect_paper_set(header, filename):
+    sources=[line for line in header.splitlines()[:20] if
+             re.match(r"\s*(?:set|paper\s+set|booklet)\b",line,re.I) or
+             re.search(r"\b(?:examination|exam|question paper|answer key)\b",line,re.I)]
+    sources.append(filename.replace("_"," ").replace("-"," "))
+    for source in sources:
+        m = re.search(r"\b(?:(?:paper|question paper|booklet)\s+)?set\s*[:=\- ]+([A-Z]|\d{1,3})\b", source, re.I)
+        if m: return m.group(1).upper()
+        m = re.search(r"\b(?:booklet|paper)\s+(?:series|set)\s*[:=\- ]*([A-Z]|\d{1,3})\b",source,re.I)
+        if m: return m.group(1).upper()
+    return UNKNOWN
+
+def normalized_pair_stem(path):
+    stem = norm(Path(path).stem)
+    stem = re.sub(r"\b(?:" + KEY_MARKERS + r"|question\s+papers?|solutions?|answers|pyqs?|qp|ak)\b"," ",stem)
+    return " ".join(stem.split())
+
+def pair_evidence(answer, paper):
+    """Return (strong, score, reason) for plausible matches; reject known conflicts.
+
+    Automatic links need exam identity or substantial filename/question evidence.
+    A score is a ranking heuristic, not a probability.
+    """
+    def value(row,k):
+        v = row.get(k,UNKNOWN)
+        if not v or v == UNKNOWN: return ""
+        if k=="subject" and "Verify subject:" in row.get("notes","") and not row.get("confirmed"): return ""
+        return re.sub(r"\W","",norm(v)) if k=="code" else norm(v)
+    same = set()
+    for k in FIELDS:
+        a,b=value(answer,k),value(paper,k)
+        if a and b:
+            if a!=b: return None
+            same.add(k)
+    identity = bool({"subject","code"} & same)
+    year = "year" in same
+    apath,bpath=answer.get("original_path") or answer["path"],paper.get("original_path") or paper["path"]
+    a_stem,b_stem = normalized_pair_stem(apath),normalized_pair_stem(bpath)
+    generic={"exam","examination","paper","test","semester","sem","end","mid","final","internal",
+             "winter","summer","spring","autumn","fall","monsoon","set","booklet","scan","file","unnamed",
+             "document","copy","pdf","january","february","march","april","may","june","july","august",
+             "september","october","november","december"}
+    meaningful=any(any(c.isalpha() for c in t) and t not in generic and
+                   not re.fullmatch(r"(?:scan|file|doc|paper|exam|sem|test|set)\d+",t) for t in a_stem.split())
+    specific_stem = (a_stem==b_stem and len(a_stem)>=6 and len(a_stem.split())>=2
+                     and meaningful
+                     and (year or Path(apath).parent==Path(bpath).parent))
+    # Question wording is useful for worked solutions that repeat question text.
+    # Require two substantial matching questions, not shared headers or answer letters.
+    overlap = 0
+    if identity or year or specific_stem:
+        aqs=[tokens(q["text"]) for q in extract_questions(answer.get("text",""))]
+        pqs=[tokens(q["text"]) for q in extract_questions(paper.get("text",""))]
+        aqs=list({frozenset(q) for q in aqs if len(q)>=4}); pqs=list({frozenset(q) for q in pqs if len(q)>=4})
+        for p in pqs:
+            if not aqs: break
+            best=max(range(len(aqs)),key=lambda i:jaccard(aqs[i],p))
+            if jaccard(aqs[best],p)>=.75:
+                overlap+=1; aqs.pop(best)
+    strong_text = overlap>=2 and (identity or year)
+    if not ((identity and (year or bool({"session","exam"} & same))) or specific_stem or strong_text): return None
+    full_exam = identity and year and {"session","exam"} <= same
+    reasons = []
+    if full_exam: reasons.append("subject/code, year, session and exam match")
+    if specific_stem: reasons.append("matching filename")
+    if strong_text: reasons.append(f"{overlap} matching question texts")
+    if "paper_set" in same: reasons.append("same paper set")
+    score = len(same)*3 + (35 if specific_stem else 0) + (35 if strong_text else 0)
+    return bool(full_exam or specific_stem or strong_text),score,", ".join(reasons) or "partial exam metadata"
 
 def tesseract_path():
     found = shutil.which("tesseract")
@@ -164,7 +265,7 @@ def classify(text, path, profiles=()):
     # A standalone header title or a descriptive filename can be a helpful draft,
     # but these guesses must always be verified before file movement.
     if out["subject"] == UNKNOWN:
-        excluded = re.compile(r"\b(?:university|institute|college|board|exam(?:ination)?|paper|syllabus|course outline|lecture notes|answer key|unit|module|course code|subject code|semester|programme?|degree|branch|department|class|max(?:imum)? marks|total marks|duration|time allowed|instructions?|date|winter|summer|spring|fall|autumn|pattern|regulation|b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|section)\b", re.I)
+        excluded = re.compile(r"\b(?:university|institute|college|board|exam(?:ination)?|paper|syllabus|course outline|lecture notes|"+KEY_MARKERS+r"|solutions?|answers?|unit|module|course code|subject code|semester|programme?|degree|branch|department|class|max(?:imum)? marks|total marks|duration|time allowed|instructions?|date|winter|summer|spring|fall|autumn|pattern|regulation|b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|section)\b", re.I)
         candidate = next((l for l in lines[:15] if 5 <= len(l) <= 60 and 2 <= len(l.split()) <= 9
             and not excluded.search(l) and not re.match(r"^(?:Q\d+|\d+|[A-Za-z]+[- ]?\d+|(?:define|explain|describe|discuss|answer|attempt)\b)",l,re.I)
             and not re.search(r"[:?=]|\b\d{4}\b",l)
@@ -176,6 +277,7 @@ def classify(text, path, profiles=()):
             stem=p.stem.replace("_"," ").replace("-"," ")
             if re.search(r"\b(?:19[89]\d|20\d{2}|semester|sem|exam|pyq|midsem|endsem|question paper)\b",stem,re.I):
                 draft=re.sub(r"\b(?:19[89]\d|20\d{2}|semester\s*[IVX\d]+|sem\s*[IVX\d]+|exam(?:ination)?|pyq|mid\s*sem|end\s*sem|question\s*paper|winter|summer|spring|autumn|fall|pdf|set\s*[A-Z0-9]+)\b"," ",stem,flags=re.I)
+                draft=re.sub(r"\b(?:"+KEY_MARKERS+r"|solutions?|answers)\b"," ",draft,flags=re.I)
                 draft=re.sub(r"\s+"," ",draft).strip(" .-")
                 if len(draft)>=3 and sum(c.isalpha() for c in draft)>=3 and len(draft)<=70:
                     out["subject"]=draft
@@ -211,16 +313,19 @@ def classify(text, path, profiles=()):
     q_count = len(re.findall(r"(?im)^\s*(?:Q(?:uestion)?\.?\s*\d+\b|\d+[.)]\s+)", text))
     signals = bool(re.search(r"\b(question paper|answer any|attempt any|maximum marks|total marks|time allowed|examination|exam duration)\b",header,re.I))
     looks_paper = signals or q_count>=3
-    if re.search(r"\b(?:syllabus|course outline|lecture notes|answer key|solutions manual)\b",header[:300],re.I):
-        looks_paper = False; notes.append("Header resembles syllabus/notes/answer key.")
+    out["paper_set"]=detect_paper_set(header,p.stem)
+    kind = document_kind(text,p,looks_paper)
+    looks_paper = kind == QUESTION_PAPER
+    if kind==ANSWER_KEY: notes.append("Detected answer key or solutions document.")
+    elif kind==OTHER: notes.append("Not clearly a question paper.")
     # A completeness signal, not a calibrated probability.
-    points = sum(out[k] != UNKNOWN for k in FIELDS)
-    score = min(100, round(100*(points/len(FIELDS))*.75 + (25 if looks_paper else 0)))
-    if not looks_paper: notes.append("Not clearly a question paper.")
+    core_fields=FIELDS[:-1]  # A paper set is optional and does not reduce completeness.
+    points = sum(out[k] != UNKNOWN for k in core_fields)
+    score = min(100, round(100*(points/len(core_fields))*.75 + (25 if looks_paper else 0)))
     if out["subject"] == UNKNOWN: notes.append("Subject needs manual identification.")
     if out["year"] == UNKNOWN: notes.append("Exam year unknown.")
     if not text.strip(): notes.append("No text extracted.")
-    return out | {"confidence":score, "paper_like":int(looks_paper), "notes":" ".join(notes)}
+    return out | {"confidence":score, "paper_like":int(looks_paper), "document_type":kind, "notes":" ".join(notes)}
 
 def shingles(txt):
     # Order-sensitive 3-word phrases, excluding tiny or empty documents.
@@ -316,7 +421,7 @@ def build_analysis(papers, profiles=(), threshold=.72):
     unknown_marks=0
     seen=set()
     for p in papers:
-        if not p.get("text") or not p.get("hash") or p["hash"] in seen: continue
+        if p.get("document_type",QUESTION_PAPER)!=QUESTION_PAPER or not p.get("text") or not p.get("hash") or p["hash"] in seen: continue
         seen.add(p["hash"])
         key=tuple(norm(p.get(k,UNKNOWN)) for k in ("institution","program","semester","subject","code"))
         if p.get("subject",UNKNOWN)==UNKNOWN: key+= (p["hash"],)

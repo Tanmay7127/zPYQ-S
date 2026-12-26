@@ -1,13 +1,13 @@
 # PYQ Vault
 **A local, universal previous-year question-paper organizer**
 
-Version 1.0 · Python desktop application · Windows-first, with Linux/macOS source compatibility.
+Version 1.1 · Python desktop application · Windows-first, with Linux/macOS source compatibility.
 
-PYQ Vault recursively reads PDFs from multiple folders, builds a searchable SQLite catalog, suggests metadata, detects duplicate candidates, and securely moves reviewed files into one organized library. It also drafts syllabus units, indexes individual questions, finds lexical repetitions, totals explicitly printed marks, exports Excel workbooks, merges PDFs and journals reversible moves. No cloud API, account, token or paid AI service is needed.
+PYQ Vault recursively reads PDFs from multiple folders, builds a searchable SQLite catalog, suggests metadata, detects duplicate candidates, and securely moves reviewed files into one organized library. It detects separate answer keys, matches them to question papers and places them next to the matched papers. It also drafts syllabus units, indexes individual questions, finds lexical repetitions, totals explicitly printed marks, exports Excel workbooks, merges PDFs and journals reversible moves. No cloud API, account, token or paid AI service is needed.
 
 ## 1. Windows quick start
 
-1. Extract this ZIP into a short, writable folder, e.g. `D:\PYQ_Vault`. Keep the project files together.
+1. Clone the repository or extract its downloaded ZIP into a short, writable folder, e.g. `D:\PYQ_Vault`. Keep the project files together.
 2. Install **Python 3.10+** (Python 3.12 recommended) from python.org. Include Tcl/Tk and the Python launcher.
 3. Double-click **setup.bat**. It creates a local virtual environment and installs PyMuPDF and openpyxl. An Internet connection is needed for the initial dependency installation.
 4. Double-click **run.bat** to start Vault.
@@ -53,7 +53,7 @@ On Ubuntu, a system package such as `tesseract-ocr` and the relevant language pa
 
 ## 3. Try safely with fictional demo papers first
 
-The ZIP does **not** contain user question papers. Generate six original synthetic PDFs to exercise the features:
+The source does **not** contain user question papers. Generate seven original synthetic PDFs, including a 2024 answer key, to exercise the features:
 
 ```powershell
 .\.venv\Scripts\python.exe demo_data.py
@@ -86,9 +86,9 @@ On your real collection, **make a separate backup first**. Try a small number of
 - Global search matches all entered words across metadata, original paths and full extracted PDF text. Subject and semester dropdowns and a status filter allow narrower views.
 - Click column headers to sort. Ctrl/Shift-click selects multiple rows.
 - Read the details panel, including classification notes, OCR issues, duplicate candidate IDs and extracted text. Open PDF uses the operating system's default viewer.
-- Edit / verify lets you change institution, program, semester, subject, subject code, year, session, exam type and regulation/pattern. Fields can be `Unknown` instead of guessed. Check verification only after inspecting the actual paper. A bulk edit applies only nonblank fields across selected papers.
+- Edit / verify lets you change institution, program, semester, subject, subject code, year, session, exam type, regulation/pattern, paper set and document type. Fields can be `Unknown` instead of guessed. Check verification only after inspecting the actual paper. A bulk edit applies only nonblank metadata fields across selected papers.
 - Select ready automatically selects ready, non-organized and non-duplicate-candidate papers from the visible table. It never moves anything.
-- The score is the proportion of detected metadata plus a question-paper signal. It is **not a calibrated probability or an accuracy guarantee**. Unknown or filename/header-inferred subjects and ambiguous years require manual verification unless explicitly resolved; non-paper documents and errors are marked for review.
+- The score is the proportion of detected core metadata plus a question-paper signal. It is **not a calibrated probability or an accuracy guarantee**. Unknown or filename/header-inferred subjects and ambiguous years require manual verification unless explicitly resolved; other non-paper documents, unpaired answer keys and errors are marked for review.
 - Reclassify unverified applies newly imported/edited profiles to unverified, non-moved catalog entries, without rereading the PDFs. Rescan if the file changed or OCR was previously unavailable.
 
 ### Move selected (the default organization method)
@@ -101,11 +101,26 @@ Your PYQ Library/
     Program/
       Semester 4/
         Statistics for Data Science/
-          DS401 - Statistics for Data Science - 2025 - Winter - End Sem.pdf
-          DS401 - Statistics for Data Science - 2024 - Winter - End Sem.pdf
+          DS401 - Statistics for Data Science - 2025 - Winter - End Sem - Question Paper.pdf
+          DS401 - Statistics for Data Science - 2025 - Winter - End Sem - Answer Key.pdf
+          DS401 - Statistics for Data Science - 2024 - Winter - End Sem - Question Paper.pdf
+          DS401 - Statistics for Data Science - 2024 - Winter - End Sem - Answer Key.pdf
 ```
 
 Missing fields appear as Unknown; review them before moving if possible. Pattern/regulation is stored in the catalog and workbook. Parent folders and filenames are sanitized for Windows compatibility. Filename conflicts get numbered suffixes. An existing file is never intentionally overwritten. If a target appears after the preview, that move fails safely instead of replacing it.
+
+### Answer keys and solutions (v1.1)
+
+- Scan question papers and answer keys from any combination of input folders. Vault uses explicit answer-key, model-answer, marking-scheme and solutions labels in PDF headers or filenames to distinguish document types; OCR can help with scans. If a label is missing or misleading, change **Document type** in **Edit / verify**.
+- Automatic matching compares subject/code, institution, program, semester, year, session, exam, pattern and paper set when known. Matching filenames and repeated question text provide additional evidence. Known conflicting metadata blocks automatic links. Uncertain or ambiguous matches remain unpaired for review; a key with no match is never automatically moved.
+- The default catalog view groups keys below their linked question paper. Use the **No answer key** and **Unpaired keys** status filters and the document-type filter to find gaps. **Open answer key** opens a linked PDF (or lets you choose if there are several). **Open linked paper** works from an answer-key row.
+- To resolve an uncertain match, select one answer-key row, click **Pair answer key**, choose the correct paper, and confirm. You can hold a key unpaired or restore automatic matching. Manual links persist until changed or the linked file is replaced/removed. Check the actual exam and set before confirming, since manual pairing can override conflicting metadata.
+- When organizing a question paper, Vault adds its linked, readable, nonduplicate answer keys to the move preview, even if a filter hides them. Selecting a key alone can also include its ready, nonduplicate question paper if it is not yet organized. Duplicate candidates are not auto-included; explicitly select any copies you really want to move. Review the full preview, then confirm.
+- The key uses the corresponding paper's actual destination folder and filename prefix, including any set label or collision suffix. It will not move if the paper is outside the selected library, unreadable, or fails to move. An answer key found later can be organized beside an already organized paper. A linked pair may have multiple answer-key PDFs; separate copies receive collision suffixes.
+- Answer keys and other documents are excluded from repeated-question analysis and marks totals, including when manually verified. The Excel inventory includes document type, linked question-paper ID and pairing notes.
+- Upgrading from v1.0 adds the new fields to the existing local catalog without moving, renaming or deleting any PDFs. Existing organized files retain their original names. If an answer key was previously organized in the wrong folder, undo its earlier move and organize it again with the correct pairing.
+
+Matching is heuristic and not a guarantee of correctness. Always check the pairing and destination preview before confirming moves.
 
 Vault implements a **verified move**: it records the intended move in SQLite, creates the destination exclusively, copies and flushes bytes, verifies SHA-256, checks the source hash again and only then removes the original source. This requires enough free disk space for a temporary second copy of each file. It may be slower than ordinary renaming, but protects against cross-drive copying errors and mismatched sources. It preserves ordinary timestamps/permissions on a best-effort basis, not special filesystem attributes. If you modify/delete files externally during a move, recovery may require manual review. Avoid scanning or moving as an administrator, moving network-synced files during sync, or running multiple Vault instances concurrently.
 
@@ -114,7 +129,7 @@ Never select valuable folders without a backup. Keep input and destination paths
 ### Duplicate candidates
 
 - Exact duplicates share the same SHA-256 content hash.
-- Near duplicates are distinct PDFs with at least 90% similarity in normalized three-word phrase sets. Only extracted text sufficiently long for comparison is considered. Near matching skips pairs whose known year, session, exam type or subject code conflict, to reduce false positives across exam sittings.
+- Near duplicates are distinct PDFs with at least 90% similarity in normalized three-word phrase sets. Only extracted text sufficiently long for comparison is considered. Near matching skips different document types and pairs whose known year, session, exam type, subject code or paper set conflict, to reduce false positives across exam sittings.
 - Near duplicates can be false positives, e.g. papers that share a header or many repeated questions. Textless scans may need OCR.
 - Both files remain in place until you decide whether to move them. Moving explicitly selected duplicates keeps each file separately; nothing is deduplicated by deletion.
 - Select ready excludes duplicate candidates automatically. No automatic duplicate deletion is provided.

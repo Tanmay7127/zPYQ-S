@@ -9,7 +9,9 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from .engine import FIELDS, UNKNOWN, classify, extract_pdf, destination, sha256, shingles, jaccard, norm
+from .engine import (FIELDS, UNKNOWN, classify, extract_pdf, destination, sha256, shingles, jaccard, norm,
+                     QUESTION_PAPER, ANSWER_KEY, OTHER, DOCUMENT_TYPES, document_kind, detect_paper_set,
+                     pair_evidence, answer_destination)
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -48,9 +50,26 @@ class Catalog:
             );
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, val TEXT);
             """)
-            if "pattern" not in {r["name"] for r in cx.execute("PRAGMA table_info(papers)")}:
-                cx.execute("ALTER TABLE papers ADD COLUMN pattern TEXT DEFAULT 'Unknown'")
+            # Additive migration: preserve all existing reviewed metadata, paths and move history.
+            columns={r["name"] for r in cx.execute("PRAGMA table_info(papers)")}
+            additions={
+                "pattern":"TEXT DEFAULT 'Unknown'", "paper_set":"TEXT DEFAULT 'Unknown'",
+                "document_type":"TEXT DEFAULT 'Other'", "type_locked":"INTEGER DEFAULT 0",
+                "original_path":"TEXT DEFAULT ''", "paired_paper_id":"INTEGER",
+                "pair_mode":"TEXT DEFAULT 'auto'", "pair_note":"TEXT DEFAULT ''"
+            }
+            for name,decl in additions.items():
+                if name not in columns: cx.execute(f"ALTER TABLE papers ADD COLUMN {name} {decl}")
+            if "document_type" not in columns:
+                for p in cx.execute("SELECT * FROM papers").fetchall():
+                    first=cx.execute("SELECT source FROM journal WHERE paper_id=? AND kind='move' ORDER BY id LIMIT 1",(p["id"],)).fetchone()
+                    original=first["source"] if first else p["path"]
+                    kind=document_kind(p["text"],original,bool(p["paper_like"]))
+                    paper_set=detect_paper_set("\n".join(p["text"].splitlines()[:30]),Path(original).stem)
+                    cx.execute("UPDATE papers SET document_type=?,paper_like=?,paper_set=?,original_path=? WHERE id=?",
+                               (kind,int(kind==QUESTION_PAPER),paper_set,original,p["id"]))
         self.reconcile()
+        self.refresh_pairs()
 
     @contextmanager
     def connect(self):
@@ -94,9 +113,20 @@ class Catalog:
         with self.connect() as cx: cx.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET val=excluded.val",(k,str(val)))
 
     def edit(self,id,values,confirmed=True):
-        values={k:str(values.get(k,UNKNOWN)).strip() or UNKNOWN for k in FIELDS}
+        prior=self.paper(id)
+        if not prior: raise ValueError("PDF is no longer in the catalog.")
+        kind=values.get("document_type")
+        if kind is not None and kind not in DOCUMENT_TYPES: raise ValueError("Invalid document type.")
+        values={k:str(values.get(k,prior[k])).strip() or UNKNOWN for k in FIELDS}
+        if kind is not None:
+            values.update(document_type=kind,paper_like=int(kind==QUESTION_PAPER),type_locked=1)
         with self.connect() as cx:
-            cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in FIELDS)+",confirmed=? WHERE id=?",(*values.values(),int(confirmed),id))
+            cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in values)+",confirmed=? WHERE id=?",(*values.values(),int(confirmed),id))
+            if kind is not None and kind!=prior["document_type"]:
+                cx.execute("UPDATE papers SET paired_paper_id=NULL,pair_mode='auto',pair_note='' WHERE id=?",(id,))
+                cx.execute("UPDATE papers SET paired_paper_id=NULL WHERE paired_paper_id=?",(id,))
+        if kind is not None and kind!=prior["document_type"]: self.refresh_duplicates()
+        self.refresh_pairs()
 
     def bulk_edit(self,ids,updates,confirmed=False):
         updates={k:str(v).strip() for k,v in updates.items() if k in FIELDS and str(v).strip()}
@@ -105,6 +135,7 @@ class Catalog:
                 values=dict(updates)
                 if confirmed or values: values["confirmed"]=int(confirmed)
                 if values: cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in values)+" WHERE id=?",(*values.values(),id))
+        self.refresh_pairs()
 
     def resuggest(self, ids=None):
         profiles=self.profiles()
@@ -112,10 +143,13 @@ class Catalog:
         count=0
         for p in self.all():
             if p["confirmed"] or p["moved"] or p["error"] or (wanted is not None and p["id"] not in wanted): continue
-            new=classify(p["text"],p["path"],profiles)
+            new=classify(p["text"],p["original_path"] or p["path"],profiles)
+            if p["type_locked"]:
+                new.update(document_type=p["document_type"],paper_like=p["paper_like"])
             with self.connect() as cx:
                 cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in new)+" WHERE id=?",(*new.values(),p["id"]))
             count+=1
+        self.refresh_pairs()
         return count
 
     def upsert(self,p):
@@ -126,8 +160,15 @@ class Catalog:
                     for k in FIELDS: p[k]=old[k]
                     p["confirmed"]=1
                 p["moved"]=old["moved"]
+                p["original_path"]=old["original_path"] or p["path"]
+                if old["type_locked"]:
+                    p.update(document_type=old["document_type"],paper_like=old["paper_like"])
             elif old:
-                p["confirmed"]=0; p["moved"]=0
+                p.update(confirmed=0,moved=0,type_locked=0,original_path=p["path"],paired_paper_id=None,pair_mode="auto",pair_note="")
+                # A manual link to replaced content must be reviewed again.
+                cx.execute("UPDATE papers SET paired_paper_id=NULL WHERE paired_paper_id=?",(old["id"],))
+            else:
+                p["original_path"]=p["path"]
             if old:
                 cx.execute("UPDATE papers SET "+",".join(k+"=?" for k in p)+" WHERE id=?",(*p.values(),old["id"]))
             else:
@@ -176,6 +217,9 @@ class Catalog:
         if not cancelled():
             progress(done,len(found),"Checking exact and near duplicates...")
             self.refresh_duplicates(cancelled)
+            if not cancelled():
+                progress(done,len(found),"Matching answer keys to question papers...")
+                self.refresh_pairs()
         return {"found":len(found),"scanned":done,"errors":errors,"warnings":warnings}
 
     def refresh_duplicates(self,cancelled=lambda:False):
@@ -192,9 +236,10 @@ class Catalog:
             if not a: continue
             for q in papers[:i]:
                 if q["hash"]==p["hash"]: continue
+                if q["document_type"]!=p["document_type"]: continue
                 # Papers from different known years/sessions or types should not be
                 # labeled near-duplicates just because questions recur.
-                identifiers=("year","session","exam","code")
+                identifiers=("year","session","exam","code","paper_set")
                 if any(p[k] not in ("",UNKNOWN) and q[k] not in ("",UNKNOWN)
                        and norm(p[k])!=norm(q[k]) for k in identifiers): continue
                 b=texts[q["id"]]
@@ -212,15 +257,82 @@ class Catalog:
                 cx.execute("UPDATE papers SET duplicate=? WHERE id=?",(msg,p["id"]))
 
     @staticmethod
+    def readable(p):
+        return bool(p and not p["error"] and p["hash"] and Path(p["path"]).is_file())
+
+    def refresh_pairs(self):
+        """Persist conservative automatic matches; explicit manual links take priority."""
+        rows=self.all()
+        questions={p["id"]:p for p in rows if p["document_type"]==QUESTION_PAPER and self.readable(p)}
+        updates=[]
+        for p in rows:
+            if p["document_type"]!=ANSWER_KEY:
+                if p["paired_paper_id"] is not None or p["pair_note"]:
+                    updates.append((None,"",p["id"]))
+                continue
+            linked=None
+            if not self.readable(p):
+                note="Answer key missing or unreadable."
+                if p["pair_mode"]=="manual": linked=p["paired_paper_id"]
+            elif p["pair_mode"]=="manual":
+                linked=p["paired_paper_id"]
+                note="Manually paired." if linked in questions else "Manual pairing unavailable; review again."
+            elif p["pair_mode"]=="unpaired":
+                note="Manual hold; automatic pairing disabled."
+            else:
+                candidates=[]
+                for q in questions.values():
+                    ev=pair_evidence(p,q)
+                    if ev: candidates.append((ev[0],ev[1],ev[2],q["id"]))
+                candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
+                if not candidates:
+                    note="No matching question paper found."
+                else:
+                    strong,score,reason,qid=candidates[0]
+                    distinctive=("matching filename" in reason or "matching question texts" in reason)
+                    if strong and (len(candidates)==1 or
+                        (distinctive and score-candidates[1][1]>=25)):
+                        linked=qid; note="Automatic match: "+reason+"."
+                    else:
+                        ids=", ".join("#"+str(c[3]) for c in candidates[:8])
+                        note=f"Match needs review ({ids})."
+            if (p["paired_paper_id"],p["pair_note"])!=(linked,note):
+                updates.append((linked,note,p["id"]))
+        if updates:
+            with self.connect() as cx:
+                cx.executemany("UPDATE papers SET paired_paper_id=?,pair_note=? WHERE id=?",updates)
+
+    def set_pair(self,key_id,paper_id=None,mode="manual"):
+        """Manually link, hold unpaired, or restore automatic matching."""
+        p=self.paper(key_id)
+        if not p or p["document_type"]!=ANSWER_KEY: raise ValueError("Select an answer-key document.")
+        if mode not in ("manual","auto","unpaired"): raise ValueError("Invalid pairing mode.")
+        if mode=="manual":
+            q=self.paper(paper_id)
+            if not self.readable(p) or not self.readable(q) or q["document_type"]!=QUESTION_PAPER:
+                raise ValueError("Both the answer key and selected question paper must be readable catalog PDFs.")
+        else: paper_id=None
+        with self.connect() as cx:
+            cx.execute("UPDATE papers SET pair_mode=?,paired_paper_id=?,pair_note='' WHERE id=?",(mode,paper_id,key_id))
+        self.refresh_pairs()
+
+    def answer_keys(self,paper_id):
+        return [p for p in self.all() if p["document_type"]==ANSWER_KEY and
+                p["paired_paper_id"]==paper_id and self.readable(p)]
+
+    @staticmethod
     def ready(p):
+        if p.get("document_type")==ANSWER_KEY:
+            return (not p["error"] and bool(p["hash"]) and p.get("paired_paper_id") is not None and
+                    p.get("pair_note","").startswith(("Automatic match:","Manually paired.")))
         return not p["error"] and bool(p["hash"]) and (p["confirmed"] or (p["paper_like"] and p["subject"]!=UNKNOWN and p["year"]!=UNKNOWN and p["confidence"]>=65 and "Verify subject:" not in p["notes"] and "Multiple possible years" not in p["notes"]))
 
     def journal(self):
         with self.connect() as cx: return [dict(r) for r in cx.execute("SELECT * FROM journal ORDER BY id DESC")]
 
-    def target(self,root,p,reserved=None,known=None):
+    def target(self,root,p,reserved=None,known=None,desired=None):
         root=Path(root).resolve()
-        desired=destination(root,p)
+        desired=Path(desired) if desired is not None else destination(root,p)
         parent=desired.parent.resolve()
         if not parent.is_relative_to(root):
             raise ValueError("Destination subfolder points outside the selected library.")
@@ -233,26 +345,65 @@ class Catalog:
         i=2
         while os.path.lexists(candidate) or key(candidate) in reserved or key(candidate) in known:
             if key(candidate)==p["path_key"]: return candidate
-            candidate=parent/(desired.stem+f" ({i})"+desired.suffix)
+            if p["document_type"]==QUESTION_PAPER and desired.stem.endswith(" - Question Paper"):
+                stem=desired.stem.removesuffix(" - Question Paper")+f" ({i}) - Question Paper"
+            else: stem=desired.stem+f" ({i})"
+            candidate=parent/(stem+desired.suffix)
             i+=1
         reserved.add(key(candidate))
         return candidate
 
     def plan(self,ids,root):
         if not root: raise ValueError("Choose a destination library folder.")
-        reserved=set(); result=[]
+        self.refresh_pairs()
+        root=Path(root).resolve()
+        rows={p["id"]:p for p in self.all()}
+        selected=list(dict.fromkeys(id for id in ids if id in rows))
+        # Expand question-paper selections to nonduplicate, paired keys (even if hidden by a filter).
+        for id in selected[:]:
+            p=rows[id]
+            if p["document_type"]==QUESTION_PAPER:
+                selected.extend(k["id"] for k in rows.values() if k["document_type"]==ANSWER_KEY
+                    and k["paired_paper_id"]==id and not k["moved"] and not k["duplicate"]
+                    and self.ready(k) and self.readable(k) and k["id"] not in selected)
+        # An answer-key-only selection also needs its not-yet-organized question paper.
+        for id in selected[:]:
+            p=rows[id]
+            if p["document_type"]!=ANSWER_KEY: continue
+            q=rows.get(p["paired_paper_id"])
+            if not self.ready(p) or not self.readable(q) or q["document_type"]!=QUESTION_PAPER:
+                raise ValueError(f"Answer key #{id} needs a verified pairing to a readable question paper.")
+            if not q["moved"] and q["id"] not in selected:
+                if q["duplicate"] or not self.ready(q):
+                    raise ValueError(f"Review question paper #{q['id']} and select it explicitly with answer key #{id}.")
+                selected.append(q["id"])
+        selected.sort(key=lambda id:rows[id]["document_type"]==ANSWER_KEY)
+        reserved=set(); result=[]; paper_targets={}
         with self.connect() as cx:
             known={r[0] for r in cx.execute("SELECT path_key FROM papers")}
         blocked={j["paper_id"] for j in self.journal() if j["status"] in ("pending","copied","attention")}
-        for id in ids:
-            p=self.paper(id)
-            if not p: continue
-            if p["moved"]: raise ValueError(f"#{id} is already organized; undo first if you need to relocate it.")
+        for id in selected:
+            p=rows[id]
+            if p["moved"]:
+                if p["document_type"]==QUESTION_PAPER and any(rows[k]["paired_paper_id"]==id and not rows[k]["moved"] for k in selected):
+                    paper_targets[id]=Path(p["path"])
+                    continue
+                raise ValueError(f"#{id} is already organized; undo first if you need to relocate it.")
             if not self.ready(p): raise ValueError(f"#{id} needs manual verification (or cannot be read).")
             if not Path(p["path"]).is_file(): raise FileNotFoundError(p["path"])
             if id in blocked:
                 raise ValueError(f"#{id} has an unresolved journal entry. Inspect History first.")
-            t=self.target(root,p,reserved,known)
+            desired=None
+            if p["document_type"]==ANSWER_KEY:
+                q=rows[p["paired_paper_id"]]
+                if q["id"] in blocked: raise ValueError(f"Question paper #{q['id']} has unresolved move history.")
+                paper_path=paper_targets.get(q["id"],Path(q["path"]) if q["moved"] else None)
+                if paper_path is None or not paper_path.resolve().is_relative_to(root):
+                    raise ValueError(f"Question paper #{q['id']} must be in the selected destination library.")
+                desired=answer_destination(paper_path)
+                p=p|{"paired_target":str(paper_path),"paired_hash":q["hash"]}
+            t=self.target(root,p,reserved,known,desired)
+            if p["document_type"]==QUESTION_PAPER: paper_targets[id]=t
             if key(t)==p["path_key"]: continue
             result.append((p,str(t)))
         return result
@@ -316,9 +467,18 @@ class Catalog:
         batch=uuid.uuid4().hex; failures=[]; moved=0
         for i,(p,target) in enumerate(plan):
             progress(i,len(plan),p["path"])
+            if p["document_type"]==ANSWER_KEY:
+                try:
+                    q=self.paper(p["paired_paper_id"])
+                    if (not q or q["document_type"]!=QUESTION_PAPER or key(q["path"])!=key(p["paired_target"])
+                        or q["hash"]!=p["paired_hash"] or sha256(q["path"])!=p["paired_hash"]):
+                        raise ValueError("Matching question paper was not moved successfully or changed; answer key left in place.")
+                except Exception as e:
+                    failures.append(f'#{p["id"]}: {e}'); continue
             j=self._entry(batch,p,p["path"],target,"move")
             try: self._transfer(j,p["path"],target,p["hash"]); moved+=1
             except Exception as e: failures.append(f'#{p["id"]}: {e}')
+        self.refresh_pairs()
         return moved,failures
 
     def undo_batch(self,batch,progress=lambda *args:None):
@@ -336,6 +496,7 @@ class Catalog:
             j=self._entry(undo_batch,p,r["target"],r["source"],"undo",r["id"])
             try: self._transfer(j,r["target"],r["source"],r["hash"]); count+=1
             except Exception as e: failures.append(f'#{r["paper_id"]}: {e}')
+        self.refresh_pairs()
         return count,failures
 
     def reconcile(self):
@@ -359,4 +520,5 @@ class Catalog:
             ids={r["paper_id"] for r in self.journal()}
             missing=[p["id"] for p in self.all() if p["id"] not in ids and not Path(p["path"]).is_file()]
             cx.executemany("DELETE FROM papers WHERE id=?",[(x,) for x in missing])
+        self.refresh_pairs()
         return len(missing)

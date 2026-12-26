@@ -9,7 +9,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-from .engine import FIELDS, UNKNOWN, extract_pdf, parse_syllabus, tesseract_path, build_analysis
+from .engine import (FIELDS, UNKNOWN, extract_pdf, parse_syllabus, tesseract_path, build_analysis,
+                     QUESTION_PAPER, ANSWER_KEY, DOCUMENT_TYPES)
 from .store import Catalog
 from .exports import inventory, analysis_workbook, merge_pdfs
 
@@ -216,7 +217,13 @@ class VaultApp:
         self.button(r,"Open data folder",lambda:self.safe_open(self.catalog.db.parent),side="right")
     def refresh_stats(self):
         papers=self.catalog.all()
-        vals=[len(papers),sum(not self.catalog.ready(p) for p in papers),sum(bool(p["duplicate"]) for p in papers),sum(bool(p["moved"]) for p in papers)]
+        by_id={p["id"]:p for p in papers}
+        def ready(p):
+            if not self.catalog.ready(p): return False
+            if p["document_type"]!=ANSWER_KEY: return True
+            q=by_id.get(p["paired_paper_id"])
+            return self.catalog.readable(q) and (q["moved"] or self.catalog.ready(q))
+        vals=[len(papers),sum(not ready(p) for p in papers),sum(bool(p["duplicate"]) for p in papers),sum(bool(p["moved"]) for p in papers)]
         for v,n in zip(self.stats.values(),vals): v.set(str(n))
     def add_root(self):
         if not self.guard(): return
@@ -254,7 +261,7 @@ class VaultApp:
     # Catalog workspace
     def build_papers(self):
         f=self.views["papers"]
-        self.search=tk.StringVar(); self.status_filter=tk.StringVar(value="All")
+        self.search=tk.StringVar(); self.status_filter=tk.StringVar(value="All"); self.type_filter=tk.StringVar(value="All types")
         self.subject_filter=tk.StringVar(value="All subjects"); self.sem_filter=tk.StringVar(value="All semesters")
         line=ttk.Frame(f); line.pack(fill="x",pady=(0,8))
         ttk.Label(line,text="Search").pack(side="left",padx=(0,6))
@@ -262,8 +269,8 @@ class VaultApp:
         self.subject_combo=ttk.Combobox(line,textvariable=self.subject_filter,state="readonly",width=22)
         self.subject_combo.pack(side="left",padx=3)
         self.sem_combo=ttk.Combobox(line,textvariable=self.sem_filter,state="readonly",width=14); self.sem_combo.pack(side="left",padx=3)
-        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=15,values=["All","Ready","Review","Duplicates","Organized","Read error","Missing"]).pack(side="left")
-        for var in (self.search,self.subject_filter,self.sem_filter,self.status_filter):
+        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=15,values=["All","Ready","Review","Duplicates","Organized","Read error","Missing","No answer key","Unpaired keys"]).pack(side="left")
+        for var in (self.search,self.subject_filter,self.sem_filter,self.status_filter,self.type_filter):
             var.trace_add("write",lambda *x:self.render_papers() if self.current=="papers" else None)
         r=ttk.Frame(f); r.pack(fill="x",pady=(0,8))
         self.button(r,"Edit / verify",self.edit_selected,side="left")
@@ -272,7 +279,13 @@ class VaultApp:
         self.button(r,"Move selected",self.move_selected,True,side="left",padx=6)
         self.button(r,"Export inventory",self.export_inventory,side="right")
         self.button(r,"Merge PDFs",self.merge_selected,side="right",padx=5)
-        specs=[("id","ID",50),("status","Status",100),("subject","Subject",183),("code","Code",77),("semester","Sem",60),("year","Year",69),("exam","Exam",110),("confidence","Score",65),("duplicate","Duplicates",135),("file","File",270),("institution","Institution",180),("program","Program",150)]
+        r=ttk.Frame(f); r.pack(fill="x",pady=(0,8))
+        self.button(r,"Open answer key",self.open_answer_key,side="left")
+        self.button(r,"Pair answer key",self.pair_selected,side="left",padx=5)
+        self.button(r,"Open linked paper",self.open_linked_paper,side="left")
+        ttk.Combobox(r,textvariable=self.type_filter,state="readonly",width=19,values=["All types",*DOCUMENT_TYPES]).pack(side="right")
+        ttk.Label(r,text="Document type").pack(side="right",padx=5)
+        specs=[("id","ID",50),("status","Status",100),("kind","Type",104),("pair","Answer key / pair",130),("subject","Subject",183),("code","Code",77),("semester","Sem",60),("year","Year",69),("exam","Exam",110),("set","Set",65),("confidence","Score",65),("duplicate","Duplicates",135),("file","File",270),("institution","Institution",180),("program","Program",150)]
         frm,self.papertree=table(f,specs,height=12); frm.pack(fill="both",expand=True)
         self.papertree.bind("<<TreeviewSelect>>",lambda e:self.selected_details())
         self.papertree.bind("<Double-1>",lambda e:self.edit_selected())
@@ -289,9 +302,17 @@ class VaultApp:
         if not Path(p["path"]).is_file(): return "Missing"
         if p["error"]: return "Read error"
         if p["moved"]: return "Organized"
+        if p["document_type"]==ANSWER_KEY:
+            q=self.rows.get(p["paired_paper_id"])
+            if not self.catalog.readable(q) or not(q["moved"] or self.catalog.ready(q)): return "Review"
         return "Ready" if self.catalog.ready(p) else "Review"
     def refresh_papers(self):
+        if not self.busy: self.catalog.refresh_pairs()
         self.rows={p["id"]:p for p in self.catalog.all()}
+        self.keys_by_paper={}
+        for p in self.rows.values():
+            if p["document_type"]==ANSWER_KEY and p["paired_paper_id"] is not None and self.catalog.ready(p) and self.catalog.readable(p):
+                self.keys_by_paper.setdefault(p["paired_paper_id"],[]).append(p)
         self.subject_combo.configure(values=["All subjects"]+sorted({p["subject"] for p in self.rows.values()}))
         self.sem_combo.configure(values=["All semesters"]+sorted({p["semester"] for p in self.rows.values()},key=lambda x:(not x.isdigit(),int(x) if x.isdigit() else x)))
         self.render_papers()
@@ -299,18 +320,35 @@ class VaultApp:
         if not hasattr(self,"papertree"): return
         selection=set(self.papertree.selection())
         self.papertree.delete(*self.papertree.get_children())
-        query=self.search.get().casefold().strip(); sub=self.subject_filter.get(); sem=self.sem_filter.get(); status=self.status_filter.get()
+        query=self.search.get().casefold().strip(); sub=self.subject_filter.get(); sem=self.sem_filter.get(); status=self.status_filter.get(); kind=self.type_filter.get()
+        # Default catalog order keeps linked keys directly below their question paper.
+        attached={k["id"] for q in self.keys_by_paper.values() for k in q}
+        ordered=[]
         for id,p in self.rows.items():
-            if sub!="All subjects" and p["subject"]!=sub: continue
-            if sem!="All semesters" and p["semester"]!=sem: continue
+            if id in attached: continue
+            ordered.append(p); ordered.extend(self.keys_by_paper.get(id,[]))
+        for p in ordered:
+            id=p["id"]
+            q=self.rows.get(p["paired_paper_id"]) if p["document_type"]==ANSWER_KEY else None
+            if sub!="All subjects" and p["subject"]!=sub and (not q or q["subject"]!=sub): continue
+            if sem!="All semesters" and p["semester"]!=sem and (not q or q["semester"]!=sem): continue
+            if kind!="All types" and p["document_type"]!=kind: continue
             s=self.paper_status(p)
             if status=="Duplicates" and not p["duplicate"]: continue
-            if status not in ("All","Duplicates") and s!=status: continue
+            if status=="No answer key" and (p["document_type"]!=QUESTION_PAPER or self.keys_by_paper.get(id)): continue
+            if status=="Unpaired keys" and (p["document_type"]!=ANSWER_KEY or self.catalog.ready(p)): continue
+            if status not in ("All","Duplicates","No answer key","Unpaired keys") and s!=status: continue
             if query:
                 haystack=" ".join(str(v) for v in p.values()).casefold()
                 if not all(term in haystack for term in query.split()): continue
             tag={"Missing":"missing","Read error":"error","Organized":"moved","Review":"review"}.get(s,"duplicate" if p["duplicate"] else "")
-            self.papertree.insert("","end",iid=str(id),values=(id,s,p["subject"],p["code"],p["semester"],p["year"],p["exam"],p["confidence"],p["duplicate"] or "—",Path(p["path"]).name,p["institution"],p["program"]),tags=(tag,))
+            pair="—"
+            if p["document_type"]==QUESTION_PAPER:
+                n=len(self.keys_by_paper.get(id,[])); pair=f"{n} linked" if n else "No key found"
+            elif p["document_type"]==ANSWER_KEY:
+                pair=f'Paper #{p["paired_paper_id"]}' if self.catalog.ready(p) else "Review pairing"
+                if q and q["moved"] and p["moved"] and Path(q["path"]).parent!=Path(p["path"]).parent: pair+=" (elsewhere)"
+            self.papertree.insert("","end",iid=str(id),values=(id,s,p["document_type"],pair,p["subject"],p["code"],p["semester"],p["year"],p["exam"],p["paper_set"],p["confidence"],p["duplicate"] or "—",Path(p["path"]).name,p["institution"],p["program"]),tags=(tag,))
         self.papertree.selection_set([i for i in selection if self.papertree.exists(i)])
         self.paper_count.set(f'{len(self.papertree.get_children())} visible  •  {len(self.rows)} total  •  Ctrl/Shift-click to select multiple PDFs')
         self.selected_details()
@@ -321,8 +359,19 @@ class VaultApp:
         ids=self.selected_ids()
         if not ids: return put_text(self.details,"Choose a paper to inspect extracted text and metadata.")
         p=self.rows[ids[0]]
-        data=f'#{p["id"]}  |  {p["path"]}\n'+"  •  ".join(f"{k.title()}: {p[k]}" for k in FIELDS)
+        data=f'#{p["id"]}  |  {p["path"]}\n'+"  •  ".join(f"{k.replace('_',' ').title()}: {p[k]}" for k in FIELDS)
         data+=f'\n{p["pages"]} pages  •  OCR: {"yes" if p["ocr"] else "no"}  •  verified: {"yes" if p["confirmed"] else "no"}'
+        data+=f'\nType: {p["document_type"]}'
+        if p["document_type"]==QUESTION_PAPER:
+            keys=self.keys_by_paper.get(p["id"],[])
+            data+="\nAnswer keys: "+(", ".join(f'#{k["id"]} {Path(k["path"]).name}' for k in keys) or "No linked answer key")
+        elif p["document_type"]==ANSWER_KEY:
+            data+="\nPairing: "+p["pair_note"]
+            if p["paired_paper_id"] in self.rows:
+                q=self.rows[p["paired_paper_id"]]
+                data+=f'\nLinked paper: #{p["paired_paper_id"]} {q["path"]}'
+                if p["moved"] and q["moved"] and Path(p["path"]).parent!=Path(q["path"]).parent:
+                    data+="\nThese PDFs are organized in different folders. Undo the prior key move, then organize it again."
         if p["duplicate"]: data+="\nDuplicate candidates: "+p["duplicate"]
         if p["notes"]: data+="\nReview: "+p["notes"]
         if p["error"]: data+="\nRead error: "+p["error"]
@@ -336,19 +385,87 @@ class VaultApp:
         ids=self.selected_ids()
         if ids: self.safe_open(self.rows[ids[0]]["path"])
         else: self.error("Select a PDF.")
+    def open_answer_key(self):
+        ids=self.selected_ids()
+        if len(ids)!=1: return self.error("Select one question paper or answer key.")
+        p=self.rows[ids[0]]
+        if p["document_type"]==ANSWER_KEY: return self.safe_open(p["path"])
+        keys=[k for k in self.catalog.answer_keys(p["id"]) if self.catalog.ready(k)]
+        if not keys: return self.error("No linked answer key found. Scan answer keys or pair one manually.")
+        if len(keys)==1: return self.safe_open(keys[0]["path"])
+        dlg=tk.Toplevel(self.root); dlg.title("Open answer key"); dlg.geometry("760x320"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=15); box.pack(fill="both",expand=True)
+        ttk.Label(box,text="Choose an answer key",style="Section.TLabel").pack(anchor="w",pady=(0,8))
+        frm,tree=table(box,[("id","ID",60),("file","File",440),("pair","Pairing",180)],7,"browse")
+        frm.pack(fill="both",expand=True)
+        for k in keys: tree.insert("","end",iid=str(k["id"]),values=(k["id"],Path(k["path"]).name,k["pair_mode"]))
+        tree.selection_set(str(keys[0]["id"]))
+        def open_key():
+            if tree.selection():
+                k=self.catalog.paper(int(tree.selection()[0])); dlg.destroy(); self.safe_open(k["path"])
+        self.button(box,"Open selected key",open_key,True,side="right",pady=8)
+        tree.bind("<Double-1>",lambda e:open_key())
+    def open_linked_paper(self):
+        ids=self.selected_ids()
+        if len(ids)!=1 or self.rows[ids[0]]["document_type"]!=ANSWER_KEY:
+            return self.error("Select one answer key.")
+        p=self.catalog.paper(ids[0]); q=self.catalog.paper(p["paired_paper_id"])
+        if not self.catalog.ready(p) or not self.catalog.readable(q): return self.error("No readable question paper is linked.")
+        self.safe_open(q["path"])
+    def pair_selected(self):
+        if not self.guard(): return
+        ids=self.selected_ids()
+        if len(ids)!=1 or self.rows[ids[0]]["document_type"]!=ANSWER_KEY:
+            return self.error("Select one answer-key row. If it is mislabeled, use Edit / verify to change its document type first.")
+        p=self.rows[ids[0]]
+        questions=[q for q in self.catalog.all() if q["document_type"]==QUESTION_PAPER and self.catalog.readable(q)]
+        dlg=tk.Toplevel(self.root); dlg.title(f"Pair answer key #{p['id']}"); dlg.geometry("900x530"); dlg.transient(self.root); dlg.grab_set()
+        box=ttk.Frame(dlg,padding=16); box.pack(fill="both",expand=True)
+        ttk.Label(box,text=Path(p["path"]).name,style="Section.TLabel",wraplength=850).pack(anchor="w")
+        ttk.Label(box,text=p["pair_note"]+"  Choose the matching paper after checking the exam details.",wraplength=850).pack(anchor="w",pady=6)
+        if p["moved"]: ttk.Label(box,text="Already organized: changing the pairing does not relocate it; undo its earlier move if needed.",wraplength=850).pack(anchor="w")
+        search=tk.StringVar(); ttk.Entry(box,textvariable=search).pack(fill="x",pady=6)
+        frm,tree=table(box,[("id","ID",50),("subject","Subject",190),("code","Code",85),("year","Year",60),("session","Session",80),("exam","Exam",80),("set","Set",55),("file","File",260)],11,"browse")
+        frm.pack(fill="both",expand=True)
+        def populate(*_):
+            tree.delete(*tree.get_children())
+            for q in questions:
+                if not all(t in " ".join(str(q[k]) for k in ("subject","code","year","session","exam","paper_set","path","institution","program")).casefold() for t in search.get().casefold().split()): continue
+                tree.insert("","end",iid=str(q["id"]),values=(q["id"],q["subject"],q["code"],q["year"],q["session"],q["exam"],q["paper_set"],Path(q["path"]).name))
+            if p["paired_paper_id"] and tree.exists(str(p["paired_paper_id"])): tree.selection_set(str(p["paired_paper_id"]))
+        populate(); search.trace_add("write",populate)
+        def save(mode):
+            qid=None
+            if mode=="manual":
+                if not tree.selection(): return messagebox.showwarning("Select paper","Select the corresponding question paper.",parent=dlg)
+                qid=int(tree.selection()[0]); q=self.catalog.paper(qid)
+                if not messagebox.askyesno("Confirm pairing",f'Link this answer key to paper #{qid}?\n\n{q["path"]}\n\nConfirm only if they belong to the same examination and set.',parent=dlg): return
+            try: self.catalog.set_pair(p["id"],qid,mode)
+            except Exception as exc: return self.error(exc)
+            dlg.destroy(); self.refresh_papers()
+        buttons=ttk.Frame(box); buttons.pack(fill="x",pady=(10,0))
+        self.button(buttons,"Link selected paper",lambda:save("manual"),True,side="right")
+        self.button(buttons,"Use auto matching",lambda:save("auto"),side="left")
+        self.button(buttons,"Hold unpaired",lambda:save("unpaired"),side="left",padx=6)
+        self.button(buttons,"Open paper",lambda:self.safe_open(self.catalog.paper(int(tree.selection()[0]))["path"]) if tree.selection() else None,side="left")
+        self.button(buttons,"Open key",lambda:self.safe_open(p["path"]),side="left",padx=5)
+        self.button(buttons,"Cancel",dlg.destroy,side="right",padx=6)
     def edit_selected(self):
         if not self.guard(): return
         ids=self.selected_ids()
         if len(ids)!=1: return self.error("Select exactly one PDF to edit.")
         p=self.rows[ids[0]]
-        dlg=tk.Toplevel(self.root); dlg.title(f"Verify paper #{p['id']}"); dlg.geometry("700x690"); dlg.transient(self.root); dlg.grab_set()
+        dlg=tk.Toplevel(self.root); dlg.title(f"Verify paper #{p['id']}"); dlg.geometry("700x760"); dlg.transient(self.root); dlg.grab_set()
         box=ttk.Frame(dlg,padding=18); box.pack(fill="both",expand=True)
         ttk.Label(box,text=Path(p["path"]).name,style="Section.TLabel",wraplength=640).pack(anchor="w",pady=(0,10))
         form=ttk.Frame(box); form.pack(fill="x"); form.columnconfigure(1,weight=1); values={}
         for i,k in enumerate(FIELDS):
-            ttk.Label(form,text=k.title()).grid(row=i,column=0,sticky="w",pady=3,padx=(0,8))
+            ttk.Label(form,text=k.replace("_"," ").title()).grid(row=i,column=0,sticky="w",pady=3,padx=(0,8))
             v=tk.StringVar(value=p[k]); values[k]=v
             ttk.Entry(form,textvariable=v).grid(row=i,column=1,sticky="ew",pady=3)
+        ttk.Label(form,text="Document type").grid(row=len(FIELDS),column=0,sticky="w",pady=3)
+        values["document_type"]=tk.StringVar(value=p["document_type"])
+        ttk.Combobox(form,textvariable=values["document_type"],values=DOCUMENT_TYPES,state="readonly").grid(row=len(FIELDS),column=1,sticky="ew",pady=3)
         ttk.Label(box,text="Review the document before checking verification. Unknown fields are allowed.",wraplength=630).pack(anchor="w",pady=8)
         confirmed=tk.BooleanVar(value=bool(p["confirmed"]))
         ttk.Checkbutton(box,text="I verified this document and approve its metadata",variable=confirmed).pack(anchor="w")
@@ -369,7 +486,7 @@ class VaultApp:
         ttk.Label(box,text="Blank fields keep each paper's existing value. Enter Unknown to clear a field. This does not move files.",wraplength=600).pack(anchor="w",pady=8)
         form=ttk.Frame(box); form.pack(fill="both",expand=True); form.columnconfigure(1,weight=1); values={}
         for i,k in enumerate(FIELDS):
-            ttk.Label(form,text=k.title()).grid(row=i,column=0,sticky="w",padx=(0,8),pady=2)
+            ttk.Label(form,text=k.replace("_"," ").title()).grid(row=i,column=0,sticky="w",padx=(0,8),pady=2)
             v=tk.StringVar(); values[k]=v
             ttk.Entry(form,textvariable=v).grid(row=i,column=1,sticky="ew",pady=2)
         confirmed=tk.BooleanVar(value=False)
@@ -379,7 +496,14 @@ class VaultApp:
             dlg.destroy(); self.refresh_papers()
         self.button(box,"Apply changes",save,True,side="right",pady=8)
     def select_ready(self):
-        ids=[i for i in self.papertree.get_children() if self.paper_status(self.rows[int(i)])=="Ready" and not self.rows[int(i)]["duplicate"]]
+        ids=[]
+        for i in self.papertree.get_children():
+            p=self.rows[int(i)]
+            if self.paper_status(p)!="Ready" or p["duplicate"]: continue
+            if p["document_type"]==ANSWER_KEY:
+                q=self.rows.get(p["paired_paper_id"])
+                if not q or (q["duplicate"] and not q["moved"]): continue
+            ids.append(i)
         self.papertree.selection_set(ids)
     def move_selected(self):
         if not self.guard(): return
@@ -395,9 +519,10 @@ class VaultApp:
         dlg=tk.Toplevel(self.root); dlg.title("Review proposed moves"); dlg.geometry("850x530"); dlg.transient(self.root); dlg.grab_set()
         box=ttk.Frame(dlg,padding=16); box.pack(fill="both",expand=True)
         dups=sum(bool(p["duplicate"]) for p,_ in plan)
-        ttk.Label(box,text=f'Review {len(plan)} moves · {dups} duplicate candidates',style="Section.TLabel").pack(anchor="w")
-        ttk.Label(box,text="Original locations will be removed only after verification. Duplicate files are retained as separate PDFs. Existing files will never be overwritten.",wraplength=790).pack(anchor="w",pady=8)
-        frm,t=text_box(box); frm.pack(fill="both",expand=True); put_text(t,"\n\n".join(f'#{p["id"]} {p["path"]}\n  → {target}'+(f'\n  {p["duplicate"]}' if p["duplicate"] else "") for p,target in plan))
+        keys=sum(p["document_type"]==ANSWER_KEY for p,_ in plan)
+        ttk.Label(box,text=f'Review {len(plan)} moves · {keys} answer keys · {dups} duplicate candidates',style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box,text="Matched, nonduplicate keys may be included automatically. Original locations are removed only after verification. Existing files will never be overwritten.",wraplength=790).pack(anchor="w",pady=8)
+        frm,t=text_box(box); frm.pack(fill="both",expand=True); put_text(t,"\n\n".join(f'#{p["id"]} [{p["document_type"]}] {p["path"]}\n  → {target}'+(f'\n  Paired with paper #{p["paired_paper_id"]}' if p["document_type"]==ANSWER_KEY else "")+(f'\n  {p["duplicate"]}' if p["duplicate"] else "") for p,target in plan))
         rr=ttk.Frame(box); rr.pack(fill="x",pady=(10,0))
         def yes():
             dlg.destroy()
@@ -580,19 +705,19 @@ class VaultApp:
         self.button(r,"Open selected question PDF",self.open_analysis_question,side="left")
         ttk.Label(r,text="Lexical matches and parsed marks are estimates. Alternatives can inflate totals.",style="Muted.TLabel",wraplength=560).pack(side="left",padx=10)
     def analyze_from_papers(self):
-        ids=self.selected_ids() or [int(i) for i in self.papertree.get_children() if self.rows[int(i)]["paper_like"] or self.rows[int(i)]["confirmed"]]
+        ids=self.selected_ids() or [int(i) for i in self.papertree.get_children() if self.rows[int(i)]["document_type"]==QUESTION_PAPER]
         self.show("analysis")
         self.run_analysis([self.rows[i] for i in ids])
     def analyze_all(self):
-        self.run_analysis([p for p in self.catalog.all() if p["paper_like"] or p["confirmed"]])
+        self.run_analysis([p for p in self.catalog.all() if p["document_type"]==QUESTION_PAPER])
     def run_analysis(self,papers):
         if not self.guard(): return
         # Count identical files once; process verified/selected readable papers only.
         usable={}
         for p in papers:
-            if p["text"] and not p["error"] and Path(p["path"]).is_file():
+            if p["document_type"]==QUESTION_PAPER and p["text"] and not p["error"] and Path(p["path"]).is_file():
                 usable.setdefault(p["hash"],p)
-        if not usable: return self.error("No readable, indexed PDFs in this selection.")
+        if not usable: return self.error("No readable question papers in this selection. Answer keys and other documents are excluded.")
         profiles=self.catalog.profiles(); threshold=self.threshold.get()
         def done(result):
             self.analysis=result

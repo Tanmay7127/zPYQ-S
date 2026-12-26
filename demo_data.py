@@ -49,9 +49,11 @@ def main():
     dest.mkdir(parents=True)
     make(dest/"downloads"/"scan01.pdf",EXAMPLE.format(year=2025))
     make(dest/"downloads"/"old"/"unnamed_2024.pdf",EXAMPLE.format(year=2024))
+    make(dest/"shared"/"statistics_2024_answer_key.pdf",EXAMPLE.format(year=2024).split("Maximum Marks:")[0]+
+         "Official Answer Key\nQ1. A statistical method for evaluating a claim.\nQ2. A distribution assigns probabilities to outcomes.\nQ3. Regression estimates a relationship.\nQ4. A normal distribution is specified by mean and variance.")
     shutil.copyfile(dest/"downloads"/"scan01.pdf",dest/"duplicate.pdf")
     make(dest/"shared"/"A3.pdf",OTHER)
     make(dest/"shared"/"image_only.pdf",EXAMPLE.format(year=2023),raster=True)
     make(dest/"documents"/"syllabus.pdf","Syllabus\nSubject: Statistics for Data Science\nUnit I: Probability distribution; normal distribution\nUnit II: Hypothesis testing; regression analysis")
-    print(f"Generated 6 fictional PDFs in {dest}\nScan this folder in Vault. Use a separate destination such as {dest.parent/'organized_demo'}.")
+    print(f"Generated 7 fictional PDFs in {dest}\nScan this folder in Vault. Use a separate destination such as {dest.parent/'organized_demo'}.")
 if __name__=="__main__": main()
