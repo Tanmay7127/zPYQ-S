@@ -89,7 +89,7 @@ function drawSources(){
   paint(box);
 }
 function addFolder(path){
-  path=path.trim().replace(/^"(.*)"$/,'$1');
+  path=path.replace(/^"(.*)"$/,'$1');
   if(!path)return;
   if(sources.includes(path))return notify('That folder is already included.');
   if(!sources.length&&(!$('destination').value||$('destination').value===suggested)){

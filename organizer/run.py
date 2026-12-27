@@ -113,7 +113,7 @@ class Workspace:
         if self.cancel.is_set():
             return None
         if not paths:
-            raise ValueError(warnings[0] if warnings else 'No PDFs found. Choose a folder containing PDF files.')
+            raise ValueError('No accessible PDFs found. '+warnings[0] if warnings else 'No PDFs found. Choose a folder containing PDF files.')
         root.mkdir(parents=True,exist_ok=True)
         if root.resolve()!=root:
             raise ValueError('The destination changed. Choose it again.')

@@ -14,6 +14,34 @@ import pymupdf
 from .identify import identify, Paper
 
 
+def windows_exact(path):
+    """Verbatim Windows names preserve spaces/dots and support deep directories."""
+    name = str(path)
+    if not path.is_absolute() or name.startswith(('\\\\?\\', '\\\\.\\')) or '..' in path.parts:
+        return path
+    prefix = '\\\\?\\'
+    if name.startswith('\\\\'):
+        name = 'UNC\\' + name[2:]
+    return type(path)(prefix + name)
+
+
+def native(path):
+    return windows_exact(path) if os.name == 'nt' else path
+
+
+def source_root(value):
+    path = Path(value).expanduser()
+    if os.name == 'nt' and path.is_absolute() and '..' not in path.parts:
+        # Resolve via a verbatim path first: resolve() on an ordinary Win32
+        # name may silently select a different directory without the space.
+        name = str(native(path).resolve())
+        if name.startswith('\\\\?\\UNC\\'):
+            return Path('\\\\' + name[8:])
+        if name.startswith('\\\\?\\') and name[5:7] == ':\\':
+            return Path(name[4:])
+    return path.resolve()
+
+
 def linked(path):
     return path.is_symlink() or bool(getattr(path.lstat(),'st_file_attributes',0) &
                                      stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -22,8 +50,8 @@ def linked(path):
 def validate(sources, output):
     if not sources or not output.strip():
         raise ValueError('Choose an input folder and a destination.')
-    roots = list(dict.fromkeys(Path(p).expanduser().resolve() for p in sources if p.strip()))
-    if not roots or any(not p.is_dir() for p in roots):
+    roots = list(dict.fromkeys(source_root(p) for p in sources if p.strip()))
+    if not roots or not any(native(p).is_dir() for p in roots):
         raise ValueError('An input folder is unavailable. Check the path or reconnect the drive.')
     destination = Path(output).expanduser()
     if not destination.is_absolute():
@@ -38,38 +66,44 @@ def validate(sources, output):
 
 def discover(roots, root, cancel, report, warnings):
     paths = set()
-    def failed(e):
-        warnings.append(str(e))
-    for folder in roots:
-        for directory, subs, names in os.walk(folder, onerror=failed):
-            if cancel.is_set():
-                return []
-            base = Path(directory)
-            for name in subs[:]:
-                child = base/name
-                try:
-                    if child == root or linked(child):
-                        subs.remove(name)
-                except OSError as exc:
-                    failed(exc)
-                    subs.remove(name)
-            for name in names:
-                if not name.lower().endswith('.pdf'):
-                    continue
-                try:
-                    path = base/name
-                    if not linked(path) and path.is_file():
-                        paths.add(path)
-                        if len(paths)%100==0:
-                            report(detail=f'{len(paths):,} PDFs found')
-                except OSError as exc:
-                    failed(exc)
+    pending = list(roots)
+    visited = set()
+    while pending:
+        if cancel.is_set():
+            return []
+        base = pending.pop()
+        if base in visited or base == root:
+            continue
+        visited.add(base)
+        try:
+            with os.scandir(native(base)) as entries:
+                for entry in entries:
+                    if cancel.is_set():
+                        return []
+                    child = base/entry.name
+                    if child == root:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode) or (getattr(info,'st_file_attributes',0)
+                                                        & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(child)
+                        elif stat.S_ISREG(info.st_mode) and entry.name.lower().endswith('.pdf'):
+                            paths.add(child)
+                            if len(paths)%100==0:
+                                report(detail=f'{len(paths):,} PDFs found')
+                    except OSError as exc:
+                        warnings.append(f'Could not inspect "{child}" ({exc.strerror or exc}).')
+        except OSError as exc:
+            warnings.append(f'Could not read folder "{base}" ({exc.strerror or exc}).')
     return sorted(paths,key=lambda p:str(p).casefold())
 
 
 def digest(path):
     h = hashlib.sha256()
-    with path.open('rb') as file:
+    with native(path).open('rb') as file:
         for chunk in iter(lambda:file.read(1024*1024),b''):
             h.update(chunk)
     return h.hexdigest()
@@ -92,9 +126,15 @@ def engine():
 def read_paper(path, ocr, report):
     """Use the first page for headers. Render only sparse, unresolved scans."""
     try:
-        before = path.stat()
+        source = native(path)
+        before = source.stat()
         fingerprint = digest(path)
-        with pymupdf.open(path) as pdf:
+        # For unusual Windows paths, let Python open the exact file. Passing
+        # a filename to the PDF library could lose its trailing spaces.
+        special = os.name=='nt' and (len(str(path))>=248 or any(
+            part.endswith((' ','.')) for part in path.parts))
+        document = pymupdf.open(stream=source.read_bytes(),filetype='pdf') if special else pymupdf.open(path)
+        with document as pdf:
             if not pdf.is_pdf or pdf.needs_pass or not pdf.page_count:
                 raise ValueError('Locked or unreadable PDF')
             first = pdf[0]
@@ -111,7 +151,7 @@ def read_paper(path, ocr, report):
                     meta = identify(path,run.stdout.decode('utf-8','replace'))
                 except (OSError,subprocess.SubprocessError,RuntimeError,ValueError):
                     meta.reason = meta.reason or 'OCR unavailable'
-        after = path.stat()
+        after = source.stat()
         if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
             raise ValueError('File changed while reading')
         meta.digest = fingerprint
@@ -141,7 +181,8 @@ def store_copy(root, item, paper_path=None):
     """Choose an output slot. Reuse identical contents, never replace an existing file."""
     if item.problem:
         raise ValueError(item.problem)
-    if linked(item.path) or not item.path.is_file():
+    source = native(item.path)
+    if linked(source) or not source.is_file():
         raise ValueError('Source unavailable')
     if item.role == 'Answer key' and not item.reason:
         if not paper_path:
@@ -196,7 +237,7 @@ def store_copy(root, item, paper_path=None):
         raise ValueError('Too many filename collisions')
     created = False
     try:
-        with item.path.open('rb') as src,free.open('xb') as dst:
+        with source.open('rb') as src,free.open('xb') as dst:
             created = True
             shutil.copyfileobj(src,dst,1024*1024)
             dst.flush()

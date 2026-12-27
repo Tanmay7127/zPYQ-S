@@ -91,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
                                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             if result.returncode:
                 raise ValueError('The folder picker could not open. Paste a folder path instead.')
-            path = result.stdout.decode('utf-8').strip()
+            path = result.stdout.decode('utf-8').rstrip('\r\n')
             return {'path':path}
         if route=='/start':
             work.start(args)
