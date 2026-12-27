@@ -120,7 +120,7 @@ on('see',()=>library('library'));
 on('checkResults',()=>library(state.last.review?'review':'library'));
 const stages=['finding','reading','pairing','copying'];
 const headlines=['Finding PDFs…','Reading papers…','Matching answer keys…','Saving sorted copies…'];
-const notes=['Looking through your folders and subfolders.','Checking subjects, semesters and exam dates.','Comparing filenames, course codes and exam sessions.','Checking each copy against its original.'];
+const notes=['Looking through your folders and subfolders.','Checking academic years, branches, subjects and exam types.','Comparing filenames, course codes and exam sessions.','Checking each copy against its original.'];
 function duration(sec){
   sec=Math.max(0,Math.round(sec));
   if(sec>=3600)return Math.floor(sec/3600)+'h '+pad(Math.floor(sec/60)%60)+'m';
@@ -150,8 +150,8 @@ function finished(){
   if(state.stage==='cancelled'&&!state.copied&&!state.existing&&!state.failed){home();notify('Stopped. Completed OCR results are saved for the next run.');return}
   const r=state.last;
   switchView('done');
-  const partial=r.cancelled||r.failed||r.warningCount;
-  txt('finished',r.cancelled?'Sorting stopped':r.failed||r.warningCount?'Finished with issues':'Your papers are organized');
+  const partial=r.cancelled||r.failed||r.warningCount||!r.copied&&!r.existing;
+  txt('finished',r.cancelled?'Sorting stopped':r.failed||r.warningCount?'Finished with issues':!r.copied&&!r.existing?'No papers exported':'Your papers are organized');
   const seal=document.querySelector('.seal');seal.replaceChildren(ico(partial?'flag':'check'));paint(seal);
   txt('outcome',num(r.processed)+' of '+num(r.total)+' PDFs processed. Your originals are unchanged.');
   $('metrics').replaceChildren();
@@ -164,7 +164,7 @@ function finished(){
   if(r.gpuWarning)messages.push(r.gpuWarning);
   if(r.failed)messages.push(num(r.failed)+' failed. Check Review for details.');
   if(r.warningCount)messages.push(num(r.warningCount)+' folder warnings. '+r.warnings[0]);
-  if(r.other)messages.push(num(r.other)+' supporting documents in Other PDFs.');
+  if(r.other)messages.push(num(r.other)+' files outside ESE and RE-ESE skipped. See Library.');
   txt('alerts',messages.join(' '));
   txt('checkResults',r.review?'Review '+num(r.review)+' files':'View library');
 }
@@ -177,6 +177,10 @@ async function poll(initial=false){
     state=data;busy=state.running;
     if(initial){
       sources=state.settings.sources;$('destination').value=state.settings.output;
+      // Keep a previous flat library separate from the website export.
+      if(state.settings.output && !state.settings.layout){
+        $('destination').value=state.settings.output.replace(/[\\/]+$/,'')+' - Website';
+      }
       if(sources.length&&state.settings.output===sources[0]+' - Sorted')suggested=state.settings.output;
       drawSources();
       $('ocr').checked=state.settings.ocr&&state.hasOCR;
@@ -199,7 +203,11 @@ on('start',async()=>{
   if(!output)return $('browse').click();
   $('start').disabled=true;clearTimeout(timer);
   try{
-    state=await api('start',{sources,output,ocr:$('ocr').checked,gpu:!state.hasGPU||$('gpu').checked});
+    const fallback={academic:$('defaultAcademic').value,sem:$('defaultSem').value,
+                    branch:$('defaultBranch').value,exam:$('defaultExam').value};
+    state=await api('start',{sources,output,fallback,ocr:$('ocr').checked,gpu:!state.hasGPU||$('gpu').checked});
+    for(const id of ['defaultAcademic','defaultSem','defaultBranch','defaultExam'])$(id).value='';
+    $('defaults').open=false;
     busy=true;$('cancel').disabled=false;txt('cancel','Stop');switchView('progress');
     if(state.running)progress();
   }finally{$('start').disabled=false;await poll()}
@@ -221,7 +229,7 @@ async function library(which){
   const subset=review?rows.filter(needs):rows;
   show('tableBox',!!subset.length);show('tableActions',!!subset.length);show('empty',!subset.length);
   txt('noFiles',!rows.length?'Your sorted papers will appear here.':'All caught up. No files need review.');
-  txt('resultText',!rows.length?'':review?'Uncertain files are kept separately. Errors show which PDFs could not be copied.':'Latest run · '+new Date(state.last.finished).toLocaleString()+' · '+num(rows.length)+' PDFs');
+  txt('resultText',!rows.length?'':review?'These originals are outside the export. File a paper first, then link its answer key.':'Latest run · '+new Date(state.last.finished).toLocaleString()+' · '+num(rows.length)+' PDFs');
   if(!subset.length)return;
   $('search').value='';
   const sem=$('semester'),type=$('type');sem.replaceChildren();type.replaceChildren();
@@ -236,7 +244,7 @@ function filter(){
     if(view==='review'&&!needs(r))return false;
     if($('semester').value&&r.sem!==$('semester').value)return false;
     if($('type').value&&r.role!==$('type').value)return false;
-    const haystack=[r.subject,r.code,r.year,r.session,r.exam,r.path,r.role,r.reason,r.output,r.error].join(' ').toLowerCase();
+    const haystack=[r.subject,r.shortSubject,r.branch,r.academic,r.study,r.code,r.year,r.session,r.exam,r.path,r.role,r.reason,r.output,r.error].join(' ').toLowerCase();
     return query.every(term=>haystack.includes(term));
   });
   filtered.sort((a,b)=>(a.output||a.path).localeCompare(b.output||b.path,undefined,{numeric:true}));
@@ -249,7 +257,7 @@ function renderList(){
   for(const r of filtered.slice(page*chunk,(page+1)*chunk)){
     const item=el('div','item'),key=r.role==='Answer key',image=el('span','square'+(key?' key':'')),description=el('div','grow');
     image.append(ico(key?'key':'paper'));
-    const title=r.subject||leaf(r.path),caption=[r.role,r.sem?'Sem '+r.sem:'',r.session,r.year,r.exam,r.code,r.variant?'Set '+r.variant:''].filter(Boolean).join(' · ');
+    const title=r.subject||leaf(r.path),caption=[r.role,r.academic,r.branch,r.sem?'Sem '+r.sem:'',r.session,r.year,r.exam,r.code,r.variant?'Set '+r.variant:''].filter(Boolean).join(' · ');
     description.append(el('b','',title),el('span','muted',caption));
     description.title=(r.output||r.path)+'\n'+r.path;
     if(needs(r))description.append(el('span','muted',r.error||r.reason+' · '+leaf(r.path)));
@@ -269,25 +277,28 @@ on('prev',()=>{page--;renderList();window.scrollTo(0,0)});
 on('next',()=>{page++;renderList();window.scrollTo(0,0)});
 $('search').oninput=filter;$('semester').onchange=$('type').onchange=filter;
 on('csv',()=>{
-  const fields=['path','output','role','subject','sem','code','year','session','exam','variant','partner','status','reason','error'];
+  const fields=['path','output','role','subject','shortSubject','branch','study','sem','code','academic','year','session','exam','variant','partner','status','reason','error'];
   const quote=s=>'"'+String(s).replace(/^(?=\s*[=+@-])/,"'").replaceAll('"','""')+'"';
-  const lines=[fields.join(','),...filtered.map(r=>fields.map(f=>quote(r[f])).join(','))];
+  const lines=[fields.join(','),...filtered.map(r=>fields.map(f=>quote(r[f]??'')).join(','))];
   const url=URL.createObjectURL(new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'}));
   const a=el('a');a.href=url;a.download='zPYQ-inventory.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 });
 function edit(r){
   editing=r.index;txt('why',r.reason);txt('filename',leaf(r.path));$('filename').title=r.path;
   $('role').value=r.role==='Answer key'?'key':'paper';
-  $('subject').value=r.subject;$('year').value=r.year;$('sem').value=r.sem;
+  for(const id of ['subject','academic','sem','branch','exam'])$(id).value=r[id]||'';
   $('filterPaper').value=r.subject;$('role').onchange();$('fix').showModal();
 }
-option($('sem'),'Unknown','');for(let n=1;n<=12;n++)option($('sem'),'Semester '+n,n);
+for(const id of ['sem','defaultSem']){
+  option($(id),id==='sem'?'Select semester':'Detect only','');
+  for(let n=1;n<=12;n++)option($(id),'Sem '+n,n);
+}
 function matches(){
   const target=$('match'),terms=$('filterPaper').value.toLowerCase().split(/\s+/);
   target.replaceChildren();
   for(const r of rows){
     if(r.role!=='Paper'||needs(r)||!r.output)continue;
-    const label=[r.subject,'Sem '+(r.sem||'?'),leaf(r.output),leaf(r.path)].join(' · ');
+    const label=[r.academic,r.branch,r.exam,r.subject,'Sem '+(r.sem||'?'),leaf(r.output),leaf(r.path)].join(' · ');
     if(terms.every(s=>label.toLowerCase().includes(s)))option(target,label,r.index);
   }
   if(!target.options.length)option(target,'No matches. Try a shorter search.','');
@@ -296,7 +307,7 @@ function matches(){
 $('filterPaper').oninput=matches;
 $('role').onchange=()=>{
   const key=$('role').value==='key';show('metadata',!key);show('linking',key);
-  for(const id of ['year','subject','sem'])$(id).disabled=key;
+  for(const id of ['academic','branch','exam','subject','sem'])$(id).disabled=key;
   if(key)matches();
 };
 on('inspect',()=>api('open',{kind:'source',index:editing}));
@@ -306,7 +317,7 @@ $('edit').onsubmit=async e=>{
   if($('role').value==='key'){
     if(!$('match').value)return notify('Select a matching paper first.');
     data.link=Number($('match').value);
-  }else Object.assign(data,{year:$('year').value,subject:$('subject').value,sem:$('sem').value});
+  }else for(const id of ['academic','branch','exam','subject','sem'])data[id]=$(id).value;
   await api('resolve',data);$('fix').close();state=await api('state');updateHistory();await library(view);notify('Organized copy saved.');
 };
 paint();poll(true);

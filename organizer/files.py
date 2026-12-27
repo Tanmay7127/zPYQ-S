@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pymupdf
 from .identify import identify, Paper
+from .archive import short_subject, study_year, academic_range
 from .acceleration import tesseract
 
 
@@ -161,16 +162,18 @@ def read_paper(path, ocr, report, prefetched=None):
             first = pdf[0]
             text = first.get_text()[:3500]
             meta = identify(path,text)
-            if len(text.strip())<40 and (meta.reason or not meta.subject or not meta.year) and ocr and meta.role!='Other':
+            if (len(text.strip())<40 and ocr and meta.role!='Other' and
+                    (meta.reason or not all((meta.subject,meta.academic,meta.sem,meta.branch,meta.exam)))):
                 report(detail='Reading scan · '+path.name)
                 try:
                     ratio = min(2.5,2400/max(1,first.rect.width,first.rect.height))
                     def render():
                         return first.get_pixmap(matrix=pymupdf.Matrix(ratio,ratio),colorspace=pymupdf.csGRAY)
                     header = ocr(fingerprint,render) if callable(ocr) else tesseract(ocr,render())
-                    meta = identify(path,header)
+                    meta = identify(path,header or text)
                 except (OSError,subprocess.SubprocessError,RuntimeError,ValueError):
-                    meta.reason = meta.reason or 'OCR unavailable'
+                    if meta.reason or not (meta.subject and meta.academic):
+                        meta.reason = meta.reason or 'OCR unavailable'
         after = source.stat()
         if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
             raise ValueError('File changed while reading')
@@ -189,57 +192,44 @@ def component(label, limit):
 
 
 def target_dir(root, item):
-    if item.role == 'Other':
-        return root/'Other PDFs'
-    if item.reason:
-        return root/'Needs review'
-    sem = f'Semester {int(item.sem):02d}' if item.sem else 'Semester unknown'
-    return root/sem/component(item.subject,62)
+    if (item.reason or item.role not in ('Paper','Answer key') or
+            not item.academic or academic_range(item.academic)!=item.academic or
+            item.sem not in map(str,range(1,13)) or not item.branch or not item.subject or
+            item.exam not in ('ESE','RE-ESE')):
+        raise ValueError('Incomplete website metadata. Check Review.')
+    return (root/item.academic/('Sem '+item.sem)/component(item.branch,45)/
+            component(short_subject(item.subject),62)/item.exam/
+            ('AK' if item.role=='Answer key' else 'QP'))
 
 
 def store_copy(root, item, paper_path=None):
-    """Choose an output slot. Reuse identical contents, never replace an existing file."""
+    """Only verified PDFs are written to the website folders."""
     if item.problem:
         raise ValueError(item.problem)
     source = native(item.path)
     if linked(source) or not source.is_file():
         raise ValueError('Source unavailable')
-    if item.role == 'Answer key' and not item.reason:
-        if not paper_path:
-            raise ValueError('The matching paper was not saved')
-        parent = paper_path.parent
-        base = paper_path.stem.removesuffix(' - 1 Paper')
-        suffix = ' - 2 Answer key'
+    parent = target_dir(root,item)
+    is_key = item.role=='Answer key'
+    if is_key:
+        if not paper_path or paper_path.parent != parent.parent/'QP':
+            raise ValueError('The matching paper was not saved in this exam folder.')
+        base = paper_path.stem
     else:
-        parent = target_dir(root,item)
-        if item.reason or item.role=='Other':
-            base = component(item.path.stem,115)
-            suffix = ''
-        else:
-            code = item.code if item.code and item.subject!=item.code else ''
-            base = component(' - '.join(filter(None,[item.period,code,item.subject])),105)
-            suffix = ' - 1 Paper'
+        base = f'{parent.parent.parent.name} {study_year(item.sem)} PYQ {item.academic[2:]}'
     if parent.resolve()!=parent or not parent.is_relative_to(root):
         raise ValueError('Output folder points outside the library')
     parent.mkdir(exist_ok=True,parents=True)
     if parent.resolve()!=parent:
         raise ValueError('Check the destination folder')
-    # Find previous numbered copies even when a user removed earlier variants.
-    is_key = suffix.startswith(' - 2')
+    # Additional keys use a distinct suffix so they cannot become another paper's key.
+    label = 'AK ' if is_key else ''
     def candidate(number):
-        extra = f' ({number})' if number>1 else ''
-        name = base+suffix+extra if is_key else base+extra+suffix
-        return parent/(name+'.pdf')
+        extra = f' ({label}{number})' if number>1 else ''
+        return parent/(base+extra+'.pdf')
 
-    first = candidate(1)
-    if os.path.lexists(first) and not linked(first) and first.is_file() and digest(first)==item.digest:
-        if digest(item.path)!=item.digest:
-            raise ValueError('Source changed. Run again.')
-        return first,'Existing'
-    stem = re.escape(base+suffix if is_key else base)
-    ending = '' if is_key else re.escape(suffix)
-    slot = re.compile(stem+r' \((\d+)\)'+ending+r'\.pdf$',re.I if os.name=='nt' else 0)
-    for old in parent.iterdir():
+    slot = re.compile(re.escape(base)+r'(?: \('+label+r'\d+\))?\.pdf$',re.I if os.name=='nt' else 0)
+    for old in sorted(parent.iterdir(),key=lambda p:p.name):
         if slot.fullmatch(old.name) and not linked(old) and old.is_file() and digest(old)==item.digest:
             if digest(item.path)!=item.digest:
                 raise ValueError('Source changed. Run again.')
@@ -248,10 +238,8 @@ def store_copy(root, item, paper_path=None):
         free = candidate(number)
         if os.path.lexists(free):
             continue
-        if suffix==' - 1 Paper':
-            stem = free.stem.removesuffix(suffix)
-            if os.path.lexists(parent/(stem+' - 2 Answer key.pdf')):
-                continue
+        if not is_key and os.path.lexists(parent.parent/'AK'/free.name):
+            continue
         break
     else:
         raise ValueError('Too many filename collisions')

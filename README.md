@@ -25,25 +25,30 @@ One worker reuses the PP-OCRv5 mobile detector and recognizer with a recognition
 
 Run **Organize PDFs** again with the same folders after stopping. zPYQ rechecks the files and reuses completed OCR results for identical content with the same recognition engine. It also skips verified copies. Recognition in progress at the time of cancellation may repeat. Older versions did not save these OCR checkpoints. An already running scan cannot switch engines mid-run.
 
-## How your copies are sorted
+## Academic year folders
 
-| Destination in your chosen folder | Contents |
+The destination contains PDFs under **Academic year → Semester → Branch → Subject → Exam → QP or AK**. The last two folders distinguish question papers from answer keys. Folders are created only when needed.
+
+| Example relative path | Document |
 | --- | --- |
-| `Semester 03/Physics/2025 Dec - Physics - 1 Paper.pdf` | Question paper |
-| `Semester 03/Physics/2025 Dec - Physics - 2 Answer key.pdf` | Matched key, beside its paper when sorted by name |
-| `Semester unknown/…` | Identified subject and year with no clear semester |
-| `Needs review/…` | Unclear metadata or an uncertain key match |
-| `Other PDFs/…` | Recognized supporting documents, such as syllabuses |
+| `2021-22/Sem 3/CSE-DS/DBMS/ESE/QP/DBMS SY PYQ 21-22.pdf` | Regular paper |
+| `2021-22/Sem 3/CSE-DS/DBMS/ESE/AK/DBMS SY PYQ 21-22.pdf` | Regular key |
+| `2021-22/Sem 3/CSE-DS/DBMS/RE-ESE/QP/DBMS SY PYQ 21-22.pdf` | Repeat paper |
+| `2021-22/Sem 3/CSE-DS/DBMS/RE-ESE/AK/DBMS SY PYQ 21-22.pdf` | Repeat key |
 
+- **Upgrading** — Finish or stop the previous run. Close zPYQ and its console. Update the app files in place to keep your local GPU setup, or use a fresh extraction and set up GPU acceleration there. Start `run.bat`, use the original source folders and run **Organize PDFs** into a fresh destination. The first upgrade suggests a separate destination ending in ` - Website`. Existing output is untouched. The app can reuse cached OCR for unchanged PDFs using the same engine. Some scans may need OCR for newly required details.
+- **Academic years** — The app prefers explicit ranges such as 2021-22 and 2021-2022. For dated exams it assumes July through June. For a lone calendar year it assumes an odd semester falls in the first calendar year and an even semester in the second. Check atypical exam schedules before publishing.
+- **Names** — Semesters 1–2 use FY, 3–4 SY, 5–6 TY and 7–8 LY. Subject abbreviations use initials, with Database Management Systems mapped to DBMS. Matched keys inherit the paper's name, including any collision number. Extra distinct keys get an AK suffix.
+- **Missing information** — If a batch shares metadata, expand **Fill missing details for this run** before starting. Select only known shared values for the branch, semester, academic year or exam type. The fields reset after starting a run. Re-enter them when repeating that batch. Uncertain papers and unpaired keys stay in Review, with their originals in place. Midterms, internal exams and supporting documents appear in Library as excluded. No review folders, CSVs or logs are automatically written to the destination.
 - The app **keeps the originals**, verifies copied bytes, and never replaces an existing PDF. Allow enough disk space for the sorted copies. A file with identical content at the same planned destination counts as already saved. Different content with the same proposed name gets a numbered filename. A PDF filed under two different subjects can have two copies.
 - The output can be a subfolder of the input. It is excluded from the scan. Do not choose a destination that contains the input folder. Symlinks and Windows reparse points are skipped. For cloud-backed folders, make local copies available first.
 - While a job runs, the display shows the current stage, PDFs left in that stage and an overall progress percentage and time estimate for the active stage. **Stop** keeps completed copies. Running again checks existing files before copying.
 - Locked, broken or missing PDFs and copy errors appear in **Review**. Fix the problem at the source and rerun. A failed PDF may have no output copy.
-- **Library** lists the most recent run and supports search, filters, opening PDFs, and exporting filtered results as CSV. Earlier sorted files stay on disk. **Review → File now** lets you enter a subject, year and semester or choose a matching paper. zPYQ remembers this choice for that file at that path while its content is unchanged. The initial review copy stays in place.
+- **Library** lists the most recent run and supports search, filters, opening PDFs, and exporting filtered results as CSV. Earlier sorted files stay on disk. **Review → File now** lets you enter the subject, academic year, semester, branch and exam type or choose a matching paper. zPYQ remembers this choice for that file at that path while its content is unchanged.
 
 ## Recognition and privacy
 
-zPYQ reads filenames, nearby folders and the first page. For example, `QP_Final-Exam_Physics(UNI23PHY301)_Semester III_2024-2025.pdf` in a `Dec 2024` folder is assigned to December 2024. Academic-year ranges are ignored when selecting the exam year. Labels such as `QP`, `ANS`, `AK` and `Answer Key` help identify document roles. Pairing considers names, subjects, codes, dates, exam types, semesters and sets. Ambiguous matches are held for review. Recognition is heuristic and can make mistakes, especially with incomplete names or inconsistent headers.
+zPYQ reads filenames, nearby folders and the first page. For example, `QP_Final-Exam_Physics(UNI23PHY301)_Semester III_2024-2025.pdf` in a `Dec 2024` folder is assigned to December 2024. The academic year is recorded separately from the calendar date. Labels such as `QP`, `ANS`, `AK` and `Answer Key` help identify document roles. Pairing considers names, subjects, branches, codes, academic years, dates, exam types, semesters and sets. Ambiguous matches are held for review. Recognition is heuristic and can make mistakes, especially with incomplete names or inconsistent headers.
 
 For scanned papers, install Tesseract with English data and restart the app. **Settings** shows whether it was detected. OCR runs only for sparse, unresolved first pages. Without either OCR engine, the app uses filenames, folders and any readable PDF text. The app checks PATH and common Windows installation locations.
 

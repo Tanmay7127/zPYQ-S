@@ -9,6 +9,9 @@ from pathlib import Path, PurePath
 import re
 import unicodedata
 
+from .archive import (academic_range, academic_year, branch_from, exam_from,
+                      BRANCH_RE, EXAM_RE, YEAR_LABEL, short_subject)
+
 def words(s):
     return ' '.join(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', s).casefold()))
 
@@ -29,7 +32,7 @@ YR = r'(?:19[89]\d|20\d\d)'
 RANGES = re.compile(r'(?<!\d)(?:'+YR+r'|\d\d)\s*(?:[-–—/]|\bto\b)\s*(?:'+YR+r'|\d\d)(?!\d)', re.I)
 ROMANS = 'I II III IV V VI VII VIII IX X XI XII'.split()
 SEM_NUM = r'(?:[1-9]|1[012]|[ivx]{1,4})'
-SEM = re.compile(r'\bsem(?:ester)?\s*[:. -]*('+SEM_NUM+r')\b',re.I)
+SEM = re.compile(r'\bsem(?:ester)?\s*[:. -]*0?('+SEM_NUM+r')\b',re.I)
 KEY = re.compile(r'\b(?:ans(?:wer)?[ -]+keys?|ans|ak|model[ -]+answers?|marking[ -]+scheme|solutions?|answers|solved[ -]+paper|answer[ -]+scheme)\b',re.I)
 QP = re.compile(r'\b(?:q[ -]?p|question[ -]+papers?|pyqs?)\b',re.I)
 CODE = re.compile(r'\b(?!img\d|doc\d|file\d|scan\d|page\d|paper\d|ay\d|qp\d|ans\d)(?:[a-z]{2,7}\d{2}[a-z]{1,9}\d[a-z0-9]{1,7}|(?!sem|set|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{2,6}\d{3,4}[a-z]?)\b',re.I)
@@ -52,6 +55,8 @@ class Paper:
     reason: str = ''
     partner: str = ''
     problem: str = ''
+    branch: str = ''
+    academic: str = ''
 
     @property
     def period(self):
@@ -106,6 +111,11 @@ def usable(title):
 
 def title_from_name(stem):
     s = re.sub(r'\s*\(\d+\)\s*$','',stem).replace('_',' ').replace('–','-').replace('—','-')
+    s = re.sub(r'^\s*\d+[.)]\s*','',s)
+    s = EXAM_RE.sub(' ',YEAR_LABEL.sub(' ',s))
+    s = re.sub(r'\b(?:branch|dept|department|program(?:me)?)\s*[:=-]?\s*',' ',s,flags=re.I)
+    s = re.sub(r'\b(?:academic year|a\.?y\.?)\s*[:=-]?\s*(?=\d)',' ',s,flags=re.I)
+    s = re.sub(r'\b(?:re[ -]*exam(?:ination)?|supplementary|repeater|backlog|atkt)\b',' ',s,flags=re.I)
     s = re.sub(r'\s*\(\s*'+CODE.pattern+r'\s*\)', ' ',s,flags=re.I)
     s = CODE.sub(' ',s)
     s = re.sub(r'\b'+YR+r'-\d\d-\d\d\b',' ',s)
@@ -113,7 +123,12 @@ def title_from_name(stem):
     s = re.sub(r'\b(?:final|re|regular|mid|end|internal|supplementary)[ -]*(?:exam(?:ination)?|term|sem(?:ester)?)\b|\b(?:atkt|backlog|exam(?:ination)?|ese|mse|regular|retest)\b',' ',s,flags=re.I)
     s = re.sub(r'\b(?:a\.?y\.?\s*)?(?:'+YR+r'|\d\d)\s*(?:-|to)\s*(?:'+YR+r'|\d\d)\b',' ',s,flags=re.I)
     s = re.sub(r'\b(?:'+MONTH+r'|summer|winter|spring|fall|monsoon|autumn)\s*'+YR+r'\b|\b(?:'+YR+r'|'+MONTH+r'|summer|winter|spring|fall|monsoon|autumn|\d+\s*marks?)\b',' ',s,flags=re.I)
+    # Remove archive tags only when a meaningful subject remains.
     s = clean(s)
+    reduced = clean(BRANCH_RE.sub(' ',s))
+    if reduced and (SEM.search(s) or QP.search(s) or KEY.search(s)) and usable(
+            clean(SEM.sub(' ',KEY.sub(' ',QP.sub(' ',reduced))))):
+        s = reduced
     # Trailing QP/AK often introduces branch and cohort labels.
     label = QP.search(s) or KEY.search(s)
     if label and usable(clean(s[:label.start()])) and not SEM.search(s[:label.start()]):
@@ -136,13 +151,17 @@ def title_from_name(stem):
 def identify(path: PurePath, text: str='') -> Paper:
     raw = path.stem.replace('_',' ')
     filename = words(raw)
-    folders = [f.name for f in list(path.parents)[:6] if f.name]
+    folders = [f.name for f in list(path.parents)[:8] if f.name]
     meta = Paper(path)
     # Ignore dates/terms from the questions and most instructions.
     header = re.split(r'(?im)^\s*(?:q(?:uestion)?\s*\.?\s*\d+\b|\d+[.)]\s)',text[:3500])[0]
     lines = [x.strip() for x in header.splitlines() if x.strip()][:30]
     key_heading = any(re.match(r'^(?:(?:final|official|provisional|model|revised) )*(?:answer key|model answers?|marking scheme|solutions?$)\b',words(x)) for x in lines)
-    key_named = bool(KEY.search(filename))
+    # Folder labels are authoritative for archives where QP and AK share a PYQ name.
+    folder_role = next((words(f) for f in folders[:3] if re.fullmatch(
+        r'(?:(?:re ?)?ese )?(?:qp|question papers?|ak|answer keys?|ans)',words(f))), '')
+    key_folder = bool(KEY.search(folder_role))
+    key_named = bool(KEY.search(filename)) or key_folder
     paper_named = bool(QP.search(filename) or re.search(r'\bsubjectiveqp\b',filename))
     if (NONPAPER.search(filename) or any(NONPAPER.match(words(l)) for l in lines[:3])) and not (key_named or paper_named or key_heading):
         meta.role = 'Other'
@@ -150,8 +169,9 @@ def identify(path: PurePath, text: str='') -> Paper:
         return meta
     if key_named or key_heading:
         meta.role = 'Answer key'
-    if (key_named or key_heading) and paper_named:
+    if (key_named or key_heading) and paper_named and re.search(r'\b(?:qp|question paper)\b',filename):
         meta.reason = 'Both paper and answer key labels'
+    meta.branch = branch_from(raw,folders,lines)
     named_sem = semester(raw)
     stored_sem = next((semester(f) for f in folders if semester(f)), '')
     meta.sem = named_sem or stored_sem or semester(header)
@@ -170,14 +190,24 @@ def identify(path: PurePath, text: str='') -> Paper:
             meta.reason = 'Exam dates disagree'
     else:
         meta.year = next((v[0] for v in [named_date,*printed,*dated] if v[0]),'')
-    scope = words(' '.join([raw,*folders[:4],header[:700]]))
-    for pattern,exam in [(r're ?exam(?:ination)?|supplementary|backlog|atkt|retest','Re-exam'),
-                         (r'mid ?(?:sem(?:ester)?|term)|mse','Midterm'),
-                         (r'internal(?: assessment)?|unit test|cia','Internal'),
-                         (r'final exam|end ?sem(?:ester)?|ese|regular exam','Final')]:
-        if re.search(r'\b(?:'+pattern+r')\b',scope):
-            meta.exam = exam
-            break
+    labelled = [l for l in lines if re.search(r'\b(?:academic (?:year|session)|a\.?y\.?|session|exam(?:ination)?)\b',l,re.I)]
+    cycles = {v for source in [*labelled,raw,*folders] if (v:=academic_range(source))}
+    if len(cycles)==1:
+        meta.academic = cycles.pop()
+        if meta.year and int(meta.year) not in (int(meta.academic[:4]),int(meta.academic[:4])+1):
+            meta.reason = meta.reason or 'Academic year and exam year disagree'
+    elif len(cycles)>1:
+        meta.reason = meta.reason or 'Academic years disagree'
+    header_exam = exam_from(lines)
+    path_exam = exam_from([raw]) or next((kind for f in folders[:5] if (kind:=exam_from([f]))),'')
+    meta.exam = header_exam or path_exam
+    if header_exam and path_exam and header_exam != path_exam:
+        # A generic end-semester heading is also printed on repeat papers.
+        if {header_exam,path_exam} == {'ESE','RE-ESE'}:
+            meta.exam = 'RE-ESE'
+        else:
+            meta.reason = meta.reason or 'Exam types disagree'
+    meta.academic = academic_year(meta)
     variant = SET.search(raw) or SET.search(header)
     meta.variant = variant[1].upper() if variant else ''
     code = CODE.search(raw) or CODE.search(header)
@@ -193,22 +223,32 @@ def identify(path: PurePath, text: str='') -> Paper:
                 break
     named = title_from_name(raw)
     meta.subject = named if named and (key_named or paper_named) else explicit or named
+    if explicit and named and compact(named)==compact(short_subject(explicit)):
+        meta.subject = explicit
+    if (folder_role or meta.exam) and not meta.subject and folders and (exam_from([folders[0]]) or folder_role):
+        for f in folders:
+            if exam_from([f]) or KEY.search(words(f)) or QP.search(words(f)):
+                continue
+            if (usable(f) and not branch_from(f,[],[]) and not semester(f) and not YEAR_LABEL.fullmatch(f)
+                    and not re.search(r'\b(?:archive|input|folders?|files|downloads|scans|papers|pdfs)\b',f,re.I)):
+                meta.subject = f
+            break
     if not meta.subject and not meta.code and (key_named or paper_named) and folders:
         title = clean(folders[0])
         if usable(title) and not re.search(r'\b(?:pyqs?|qp|papers?|documents|downloads|input|scans?|archive|sorted|files|misc|untitled|exams?|old|new|college|keys?|answers?|pdfs?)\b',title,re.I):
             if len(title.split())>=2 and compact(title) in compact(header):
                 meta.subject = title
-    is_exam = (paper_named or key_named or key_heading or
+    is_exam = (folder_role or meta.exam or paper_named or key_named or key_heading or
                bool(re.search(r'\b(?:question paper|exam(?:ination)?|maximum marks|total marks|answer any|attempt any)\b',header,re.I))
                or bool(re.search(r'\b(?:qp|pyqs?|re ?exam)\b',words(' '.join(folders))) and meta.sem and folder_date[0]))
-    if not is_exam and not (explicit and meta.year):
-        meta.reason = 'Check document type'
+    if not is_exam and not (explicit and (meta.year or meta.academic)):
+        meta.reason = meta.reason or 'Check document type'
     if not meta.subject and meta.code:
         meta.subject = meta.code
     if meta.role == 'Paper':
         if not meta.subject:
             meta.reason = meta.reason or 'Subject missing'
-        if not meta.year:
+        if not (meta.year or meta.academic):
             meta.reason = meta.reason or 'Exam year missing'
     return meta
 
@@ -223,6 +263,8 @@ def pair(items):
             yield 'code',p.code
         if p.subject:
             yield 'subject',compact(p.subject)
+            if p.academic and p.sem and p.branch and p.exam:
+                yield 'short',short_subject(p.subject)
     for paper in items:
         if paper.role=='Paper' and not (paper.reason or paper.problem):
             for token in signatures(paper):
@@ -234,11 +276,16 @@ def pair(items):
         for token in signatures(answer):
             for q in index[token]:
                 if any(a and b and a!=b for a,b in (
+                   (answer.branch,q.branch),(answer.academic,q.academic),
                    (answer.year,q.year),(answer.sem,q.sem),(answer.session,q.session),
                    (answer.exam,q.exam),(answer.code,q.code),(answer.variant,q.variant))):
                     continue
                 local = answer.path.parent == q.path.parent
-                same_year = answer.year and answer.year == q.year
+                same_year = ((answer.year and answer.year == q.year) or
+                             (answer.academic and answer.academic == q.academic))
+                if token[0]=='short' and not (compact(answer.subject)==compact(short_subject(q.subject))
+                                              or compact(q.subject)==compact(short_subject(answer.subject))):
+                    continue
                 if token[0]=='filename':
                     if not (local and (answer.subject or answer.code) or same_year and
                             (answer.code or answer.subject and compact(q.subject)==compact(answer.subject))):
@@ -248,9 +295,9 @@ def pair(items):
                     if not (same_year and ((answer.session and answer.session==q.session) or
                             (answer.exam and answer.exam==q.exam) or local and answer.variant)):
                         continue
-                    score = 4 if token[0]=='code' else 2
+                    score = {'code':4,'subject':2,'short':1}[token[0]]
                 score += int(local)*10
-                identity = q.digest or str(q.path)
+                identity = (q.digest or str(q.path),q.branch,q.sem,q.academic,q.exam,q.subject,q.variant)
                 if identity not in matches or score>matches[identity][0]:
                     matches[identity] = (score,q)
         if not matches:
@@ -263,5 +310,5 @@ def pair(items):
             continue
         q = choices[0]
         answer.partner = str(q.path)
-        for field in ('subject','sem','code','year','session','exam','variant'):
+        for field in ('subject','sem','code','year','session','exam','variant','branch','academic'):
             setattr(answer,field,getattr(q,field))

@@ -22,7 +22,7 @@
 <main>
   <section id="home">
     <h1>Organize your papers</h1>
-    <p class="lead">Sort PDFs by semester and subject, with answer keys next to their question papers.</p>
+    <p class="lead">Group ESE and RE-ESE papers by academic year, semester, branch and subject.</p>
     <div class="workspace">
       <section class="card form">
         <div class="row"><h2>Source folders</h2><button id="paste" class="link"><i data-icon="clipboard"></i>Paste path</button></div>
@@ -33,6 +33,16 @@
         </button>
         <label for="destination" class="label">Save copies to</label>
         <div class="path"><i data-icon="folder"></i><input id="destination" placeholder="Suggested when you choose a folder" autocomplete="off" spellcheck="false"><button id="browse" class="small">Browse</button></div>
+        <details id="defaults">
+          <summary>Fill missing details for this run</summary>
+          <p class="muted">Use only for details shared by the whole batch. Detected values take priority.</p>
+          <div class="pair">
+            <label>Academic year<input id="defaultAcademic" placeholder="2021-22" maxlength="9"></label>
+            <label>Semester<select id="defaultSem"></select></label>
+            <label>Branch<input id="defaultBranch" placeholder="CSE-DS" maxlength="45"></label>
+            <label>Exam type<select id="defaultExam"><option value="">Detect only</option><option>ESE</option><option>RE-ESE</option></select></label>
+          </div>
+        </details>
         <button class="primary" id="start">Organize PDFs<i data-icon="arrow"></i></button>
         <div class="safe"><i data-icon="shield"></i>Your original files stay where they are.</div>
       </section>
@@ -50,15 +60,16 @@
         </div>
         <div class="example">
           <h2>Example output</h2>
-          <div class="file"><i class="directory"></i>Semester 03</div>
+          <div class="file"><i class="directory"></i>2021-22 / Sem 3 / CSE-DS / DBMS</div>
           <div class="tree">
-            <div class="file"><i class="directory"></i>Physics</div>
+            <div class="file"><i class="directory"></i>ESE</div>
             <div class="tree">
-              <div class="file leaf"><i data-icon="paper"></i>2025 Dec - Physics - 1 Paper.pdf</div>
-              <div class="file leaf key"><i data-icon="key"></i>2025 Dec - Physics - 2 Answer key.pdf</div>
+              <div class="file leaf"><i data-icon="paper"></i>QP / DBMS SY PYQ 21-22.pdf</div>
+              <div class="file leaf key"><i data-icon="key"></i>AK / DBMS SY PYQ 21-22.pdf</div>
             </div>
+            <div class="file"><i class="directory"></i>RE-ESE</div>
           </div>
-          <p class="muted">Unclear PDFs go into a separate <strong>Needs review</strong> folder.</p>
+          <p class="muted">Each exam has separate QP and AK folders as needed. Unclear PDFs stay in <strong>Review</strong> until you file them.</p>
         </div>
       </aside>
     </div>
@@ -102,7 +113,7 @@
     <p id="resultText" class="lead"></p>
     <div class="card" id="tableBox">
       <div class="filters">
-        <label class="search"><i data-icon="search"></i><input type="search" placeholder="Search by subject, date or filename" id="search" aria-label="Search PDFs"></label>
+        <label class="search"><i data-icon="search"></i><input type="search" placeholder="Search branch, subject, year or filename" id="search" aria-label="Search PDFs"></label>
         <select id="semester" aria-label="Filter by semester"></select>
         <select id="type" aria-label="Filter by type"></select>
       </div>
@@ -137,13 +148,18 @@
     <select id="role"><option value="paper">Question paper</option><option value="key">Answer key</option></select>
     <div id="metadata">
       <label class="label" for="subject">Subject</label><input id="subject" maxlength="100">
-      <div class="pair"><label>Semester<select id="sem"></select></label><label>Year<input id="year" type="number" min="1900" max="2099"></label></div>
+      <div class="pair">
+        <label>Academic year<input id="academic" placeholder="2021-22" maxlength="9" required></label>
+        <label>Semester<select id="sem" required></select></label>
+        <label>Branch<input id="branch" maxlength="45" placeholder="CSE-DS" required></label>
+        <label>Exam type<select id="exam" required><option value="">Select exam</option><option>ESE</option><option>RE-ESE</option></select></label>
+      </div>
     </div>
     <div id="linking" hidden><label class="label" for="filterPaper">Matching paper</label>
       <input id="filterPaper" placeholder="Search subject or filename"><select id="match" aria-label="Select the paper" size="5"></select>
       <button type="button" class="link" id="previewMatch">Open selected paper<i data-icon="external"></i></button>
     </div>
-    <p class="muted">Saves an organized copy and remembers this choice. The review copy is kept.</p>
+    <p class="muted">Saves an organized copy and remembers this choice. The original stays in place.</p>
     <button class="primary">Save to library</button>
   </form>
 </dialog>

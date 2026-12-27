@@ -79,7 +79,7 @@ while True:
             self.assertIsNone(reader.process)
 
     def test_checkpoint_restart_and_changed_content(self):
-        src = self.home/'src'
+        src = self.home/'src'/'Sem 3'/'IT'/'ESE'
         pdf(src/'a.pdf','Scan A')
         pdf(src/'b.pdf','Scan B')
         opts = dict(sources=[str(src)],output=str(self.home/'out'),gpu=False,ocr=True)
@@ -109,7 +109,7 @@ while True:
         self.assertEqual(second.previous['rows'][0]['subject'],'History')
 
     def test_gpu_selection_on_demand(self):
-        src = self.home/'in'
+        src = self.home/'in'/'Sem 3'/'IT'/'ESE'
         pdf(src/'scan.pdf','x')
         pdf(src/'Statistics QP May 2024.pdf','x')
         w = Workspace(self.home/'settings')

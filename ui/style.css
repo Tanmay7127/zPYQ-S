@@ -195,3 +195,10 @@ hr{border:0;border-top:1px solid var(--line);margin-bottom:16px}
 }
 
 #scanInfo{margin-top:14px;color:#504290;overflow-wrap:anywhere}
+
+#defaults{margin-top:17px;font-size:14px}
+#defaults summary{cursor:pointer;color:var(--brand);font-weight:600}
+#defaults p{margin:8px 0 0;font-size:13px}
+#defaults select{width:100%}
+.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.example .file{min-height:32px;height:auto;overflow-wrap:anywhere}

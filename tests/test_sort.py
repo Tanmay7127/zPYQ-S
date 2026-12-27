@@ -88,7 +88,8 @@ class FileTests(unittest.TestCase):
         self.src.mkdir()
         self.out = self.home/'Sorted'
         self.work = Workspace(self.home/'data')
-        self.opts = dict(sources=[str(self.src)],output=str(self.out),ocr=False)
+        self.opts = dict(sources=[str(self.src)],output=str(self.out),ocr=False,
+                         fallback=dict(sem='3',branch='IT',exam='ESE'))
 
     def sort(self):
         self.work.start(self.opts).join(20)
@@ -112,15 +113,14 @@ class FileTests(unittest.TestCase):
         hashes = [digest(q),digest(k)]
         self.out = self.src/'Sorted'
         self.opts.update(output=str(self.out),sources=[str(self.src),str(folder)])
-        occupied = self.out/'Semester 03'/'Data Structures'/'2025 Dec - Data Structures - 1 Paper.pdf'
+        occupied = self.out/'2025-26'/'Sem 3'/'IT'/'DS'/'ESE'/'QP'/'DS SY PYQ 25-26.pdf'
         occupied.parent.mkdir(parents=True)
         occupied.write_bytes(b'Preserve me')
         r = self.sort()
         self.assertEqual((r['total'],r['copied'],r['paired'],r['failed']),(2,2,1,0))
         copies = [Path(s['output']) for s in r['rows']]
-        self.assertEqual(copies[0].parent,copies[1].parent)
-        self.assertIn('(2) - 1 Paper',copies[0].name)
-        self.assertIn('(2) - 2 Answer key',copies[1].name)
+        self.assertEqual(copies[0],occupied.with_name('DS SY PYQ 25-26 (2).pdf'))
+        self.assertEqual(copies[1],occupied.parent.parent/'AK'/copies[0].name)
         self.assertEqual([digest(x) for x in copies],hashes)
         self.assertEqual(occupied.read_bytes(),b'Preserve me')
         self.assertEqual([digest(q),digest(k)],hashes)
@@ -144,9 +144,9 @@ class FileTests(unittest.TestCase):
         pdf(self.src/'syllabus.pdf','syllabus')
         (self.src/'damaged.pdf').write_bytes(b'broken')
         r = self.sort()
-        self.assertEqual((r['copied'],r['review'],r['failed'],r['other']),(2,2,1,1))
-        self.assertTrue((self.out/'Needs review'/'unknown.pdf').is_file())
-        self.assertTrue((self.out/'Other PDFs'/'syllabus.pdf').is_file())
+        self.assertEqual((r['copied'],r['review'],r['failed'],r['other']),(0,2,1,1))
+        self.assertEqual(list(self.out.iterdir()),[])
+        self.assertTrue(all(not row['output'] for row in r['rows']))
 
     def test_remembers_corrected_title(self):
         src = pdf(self.src/'scan.pdf','Unclear')
@@ -166,7 +166,7 @@ class FileTests(unittest.TestCase):
         result = self.sort()
         self.assertEqual(result['review'],1)
         saved = Path(self.work.resolve(dict(index=1,link=0)))
-        self.assertEqual(saved.parent.name,'Calculus')
+        self.assertEqual(saved,self.out/'2023-24'/'Sem 3'/'IT'/'Calculus'/'ESE'/'AK'/'Calculus SY PYQ 23-24.pdf')
         self.assertEqual(self.sort()['paired'],1)
         self.assertEqual(self.work.previous['rows'][1]['output'],str(saved))
 
@@ -192,6 +192,7 @@ class FileTests(unittest.TestCase):
     def test_changed_source(self):
         path = pdf(self.src/'Algebra QP 2026.pdf')
         p = read_paper(path,'',lambda **kw:None)
+        p.branch,p.sem,p.exam,p.academic = 'IT','3','ESE','2026-27'
         path.write_bytes(b'changed')
         with self.assertRaises(ValueError):
             store_copy(self.out,p)
@@ -204,7 +205,7 @@ class FileTests(unittest.TestCase):
         pdf(self.src/'Math QP 2024.pdf')
         self.out.mkdir()
         try:
-            (self.out/'Semester unknown').symlink_to(self.src,target_is_directory=True)
+            (self.out/'2024-25').symlink_to(self.src,target_is_directory=True)
         except OSError:
             self.skipTest('No permission to create test links')
         self.assertEqual(self.sort()['failed'],1)

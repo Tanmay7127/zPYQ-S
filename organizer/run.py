@@ -13,6 +13,7 @@ from contextlib import nullcontext, suppress
 
 from .files import validate, discover, read_ahead, read_paper, store_copy, digest, engine, linked
 from .identify import Paper, pair
+from .archive import defaults, prepare, study_year, short_subject
 from .acceleration import Reader, available
 
 
@@ -40,13 +41,16 @@ def paper_id(p):
 
 def fix(p, changes):
     name = changes['subject'].strip()
-    sem = str(changes.get('sem',''))
-    year = str(changes.get('year',''))
-    if not name or len(name)>100 or not year.isascii() or not year.isdigit() or not 1900<=int(year)<=2099:
-        raise ValueError('Enter a subject and a four-digit exam year.')
-    if sem and sem not in map(str,range(1,13)):
-        raise ValueError('Choose a semester from 1 to 12.')
-    return replace(p,role='Paper',subject=name,sem=sem,year=year,reason='',partner='')
+    if not name or len(name)>100:
+        raise ValueError('Enter a subject of up to 100 characters.')
+    fields = defaults(changes)
+    # Older corrections recorded a calendar year only.
+    fixed = replace(p,role='Paper',subject=name,year=str(changes.get('year',p.year)),
+                    reason='',partner='')
+    for key,value in fields.items():
+        if value:
+            setattr(fixed,key,value)
+    return fixed
 
 
 def attach(key, paper):
@@ -55,6 +59,7 @@ def attach(key, paper):
 
 def record(item,path='',status='Failed',error=''):
     row = asdict(item)
+    row.update(study=study_year(item.sem),shortSubject=short_subject(item.subject))
     row.update(path=str(item.path),output=str(path),status=status,error=error)
     return row
 
@@ -93,6 +98,7 @@ class Workspace:
                 raise ValueError('Sorting is already running.')
             roots,root = validate(options['sources'],options['output'])
             prefs = dict(sources=list(map(str,roots)),output=str(root),ocr=bool(options.get('ocr',True)),gpu=bool(options.get('gpu',True)))
+            prefs.update(layout='academic',fallback=defaults(options.get('fallback',{})))
             save(self.home/'preferences.json',prefs)
             self.settings = prefs
             self.cancel.clear()
@@ -139,6 +145,7 @@ class Workspace:
                 correction = self.fixes.get(paper_id(p),{})
                 if not p.problem and 'subject' in correction:
                     p = fix(p,correction)
+                prepare(p,self.settings['fallback'])
                 items.append(p)
         if self.cancel.is_set():
             return None
@@ -164,6 +171,10 @@ class Workspace:
             try:
                 if p.problem:
                     raise ValueError(p.problem)
+                if p.reason or p.role=='Other':
+                    rows.append(record(p,status='Excluded' if p.role=='Other' else 'Review'))
+                    self.report(done=i+1,percent=62+int((i+1)/total*38))
+                    continue
                 partner = None
                 if p.partner:
                     partner,expected = papers.get(p.partner,(None,None))
@@ -181,7 +192,7 @@ class Workspace:
             self.report(done=i+1,percent=62+int((i+1)/total*38),copied=copied,existing=existing,failed=failed)
         if not rows:
             return None
-        result = dict(total=total,output=str(root),rows=rows,finished=datetime.now().isoformat(timespec='seconds'),
+        result = dict(layout='academic',fallback=self.settings['fallback'],total=total,output=str(root),rows=rows,finished=datetime.now().isoformat(timespec='seconds'),
                       cached=self.state.get('cached',0),gpuWarning=self.state.get('gpuWarning',''),
                       cancelled=len(rows)<total,warnings=warnings[:30],warningCount=len(warnings))
         return self._summarize(result)
@@ -194,7 +205,7 @@ class Workspace:
                       failed=sum(bool(r['error']) for r in rows),
                       review=sum(bool(r['error'] or r['reason'] and r['role']!='Other') for r in rows),
                       paired=sum(bool(r['partner'] and r['output'] and not r['reason']) for r in rows),
-                      other=sum(r['role']=='Other' and bool(r['output']) for r in rows))
+                      other=sum(r['role']=='Other' and not r['error'] for r in rows))
         return result
 
     def row(self,index):
@@ -208,10 +219,12 @@ class Workspace:
             if self.state['running']:
                 raise ValueError('Wait for sorting to finish.')
             index = options['index']
+            if self.previous.get('layout')!='academic':
+                raise ValueError('Run Organize PDFs once to switch to the academic year layout.')
             old = self.row(index)
             if old['error'] or not old['reason'] or old['role']=='Other':
                 raise ValueError('Only unresolved PDFs can be filed here.')
-            p = Paper(Path(old['path']),digest=old['digest'],code=old['code'],session=old['session'],
+            p = Paper(Path(old['path']),digest=old['digest'],code=old['code'],session=old['session'],year=old['year'],
                       exam=old['exam'],variant=old['variant'])
             partner = None
             root = Path(self.previous['output'])
@@ -228,7 +241,11 @@ class Workspace:
                 correction = dict(link=paper_id(paper))
             else:
                 corrected = fix(p,options)
-                correction = dict(subject=corrected.subject,sem=corrected.sem,year=corrected.year)
+                prepare(corrected,self.previous.get('fallback',defaults({})))
+                if corrected.reason:
+                    raise ValueError(corrected.reason)
+                correction = dict(subject=corrected.subject,sem=corrected.sem,year=corrected.year,
+                                  academic=corrected.academic,branch=corrected.branch,exam=corrected.exam)
             target,status = store_copy(root,corrected,partner)
             self.fixes[paper_id(p)] = correction
             save(self.home/'corrections.json',self.fixes)

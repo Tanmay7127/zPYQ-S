@@ -52,7 +52,7 @@ class Service(unittest.TestCase):
         self.assertFalse(refs-set(ids),refs-set(ids))
 
     def test_single_action_runs_to_completion(self):
-        src = self.base/'in'
+        src = self.base/'in'/'Sem 3'/'IT'/'ESE'
         output = self.base/'out'
         pdf(src/'Physics QP May 2025.pdf')
         pdf(src/'Physics AK May 2025.pdf','Answer Key')
@@ -65,10 +65,10 @@ class Service(unittest.TestCase):
                 break
             time.sleep(.01)
         self.assertEqual(status['stage'],'complete')
-        self.assertEqual((status['last']['copied'],status['last']['paired'],status['last']['review']),(3,1,1))
+        self.assertEqual((status['last']['copied'],status['last']['paired'],status['last']['review']),(2,1,1))
         rows = self.request('/rows',{})[1]
         index = next(i for i,r in enumerate(rows) if r['reason'])
-        self.assertEqual(self.request('/resolve',dict(index=index,subject='Math',year='2024',sem='1'))[0],200)
+        self.assertEqual(self.request('/resolve',dict(index=index,subject='Math',academic='2024-25',sem='1',branch='COMP',exam='ESE'))[0],200)
         self.assertEqual(self.request('/state',{})[1]['last']['review'],0)
         with patch('app.open_local') as launch:
             self.assertEqual(self.request('/open',dict(kind='folder'))[0],200)

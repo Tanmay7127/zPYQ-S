@@ -46,7 +46,7 @@ class Paths(unittest.TestCase):
             src = base/'input'
             gone = src/'missing'
             gone.mkdir(parents=True)
-            pdf(src/'fine'/'Physics QP 2025.pdf')
+            pdf(src/'fine'/'Sem 3'/'IT'/'ESE'/'Physics QP 2025.pdf')
             scan = os.scandir
             def simulate(path):
                 if path == native(gone):
