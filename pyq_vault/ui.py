@@ -332,7 +332,7 @@ class VaultApp:
         self.subject_combo=ttk.Combobox(line,textvariable=self.subject_filter,state="readonly",width=22)
         self.subject_combo.pack(side="left",padx=3)
         self.sem_combo=ttk.Combobox(line,textvariable=self.sem_filter,state="readonly",width=14); self.sem_combo.pack(side="left",padx=3)
-        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=18,values=["All","Ready","Review","Duplicates","Organized","Other PDFs","Read error","Missing","No answer key","Unpaired keys","Needs OCR","Unclear type","Conflicting years","Missing year","Missing subject","Unclear subject","Limited evidence","Unpaired key","Check linked paper"]).pack(side="left")
+        ttk.Combobox(line,textvariable=self.status_filter,state="readonly",width=18,values=["All","Ready","Review","Duplicates","Organized","Other PDFs","Read error","Missing","No answer key","Unpaired keys","Needs OCR","Unclear type","Conflicting years","Missing year","Missing subject","Unclear subject","Conflicting course code","Limited evidence","Unpaired key","Check linked paper"]).pack(side="left")
         for var in (self.search,self.subject_filter,self.sem_filter,self.status_filter,self.type_filter):
             var.trace_add("write",lambda *x:self.render_papers() if self.current=="papers" else None)
         r=ttk.Frame(f); r.pack(fill="x",pady=(0,8))
@@ -577,19 +577,33 @@ class VaultApp:
             dlg.destroy(); self.refresh_papers()
         self.button(box,"Apply changes",save,True,side="right",pady=8)
     def select_ready(self):
+        visible=[(i,self.rows[int(i)]) for i in self.papertree.get_children()]
+        ready=[(i,p) for i,p in visible if self.paper_status(p)=="Ready"]
+        duplicate_count=sum(bool(p["duplicate"]) for _,p in ready)
+        include=False
+        if duplicate_count:
+            include=messagebox.askyesnocancel(
+                "Include duplicate candidates?",
+                f"{duplicate_count} ready files are duplicate candidates.\n\n"
+                "Yes: select all ready files, preserving every copy.\n"
+                "No: select ready files without duplicate candidates.\n"
+                "Cancel: leave the current selection unchanged.\n\n"
+                "Neither option deletes or overwrites files.",parent=self.root)
+            if include is None: return
         ids=[]
-        for i in self.papertree.get_children():
-            p=self.rows[int(i)]
-            if self.paper_status(p)!="Ready" or p["duplicate"]: continue
+        for i,p in ready:
+            if p["duplicate"] and not include: continue
             if p["document_type"]==ANSWER_KEY:
                 q=self.rows.get(p["paired_paper_id"])
-                if not q or (q["duplicate"] and not q["moved"]): continue
+                if not q or (q["duplicate"] and not q["moved"] and not include): continue
+                # The plan requires explicitly selected duplicate papers.
+                if q["duplicate"] and not q["moved"] and str(q["id"]) not in {j for j,_ in ready}: continue
             ids.append(i)
         self.papertree.selection_set(ids)
     def move_selected(self):
         if not self.guard(): return
         ids=self.selected_ids()
-        if not ids: return self.error("Select papers to move. Use Select ready to exclude duplicate candidates.")
+        if not ids: return self.error("Select papers to move. Use Select ready to select ready files, with or without duplicate candidates.")
         if not self.destination.get().strip():
             self.choose_dest()
             if not self.destination.get().strip(): return

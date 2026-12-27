@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .engine import (FIELDS, UNKNOWN, classify, extract_pdf, destination, sha256, shingles, jaccard, norm,
                      QUESTION_PAPER, ANSWER_KEY, OTHER, DOCUMENT_TYPES, document_kind, detect_paper_set,
-                     pair_evidence, answer_destination)
+                     pair_evidence, prepare_pair, answer_destination)
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -240,6 +240,9 @@ class Catalog:
         for p in papers:
             if cancelled(): return
             texts[p["id"]]=shingles(p["text"])
+        # Compare normalized identity fields once, rather than millions of regex calls.
+        identifiers=("year","session","exam","code","paper_set")
+        identities={p["id"]:tuple(norm(p[k]) if p[k] not in ("",UNKNOWN) else "" for k in identifiers) for p in papers}
         # Compare distinct hashes only; compare lengths before expensive set overlap.
         for i,p in enumerate(papers):
             if cancelled(): return
@@ -250,9 +253,7 @@ class Catalog:
                 if q["document_type"]!=p["document_type"]: continue
                 # Papers from different known years/sessions or types should not be
                 # labeled near-duplicates just because questions recur.
-                identifiers=("year","session","exam","code","paper_set")
-                if any(p[k] not in ("",UNKNOWN) and q[k] not in ("",UNKNOWN)
-                       and norm(p[k])!=norm(q[k]) for k in identifiers): continue
+                if any(a and b and a!=b for a,b in zip(identities[p["id"]],identities[q["id"]])): continue
                 b=texts[q["id"]]
                 if not b or min(len(a),len(b))/max(len(a),len(b))<.9: continue
                 if jaccard(a,b)>=.9:
@@ -276,6 +277,8 @@ class Catalog:
         rows=self.all()
         questions={p["id"]:p for p in rows if p["document_type"]==QUESTION_PAPER and self.readable(p)}
         updates=[]
+        prepared={qid:prepare_pair(q) for qid,q in questions.items()}
+        question_cache={}
         for p in rows:
             if cancelled(): return
             if p["document_type"]!=ANSWER_KEY:
@@ -291,11 +294,14 @@ class Catalog:
                 note="Manually paired." if linked in questions else "Manual pairing unavailable; review again."
             elif p["pair_mode"]=="unpaired":
                 note="Manual hold; automatic pairing disabled."
+            elif not p["confirmed"] and any(flag in p["notes"] for flag in ("Multiple possible years","Verify course code:","Verify subject: header and explicit archive filename disagree.")):
+                note="Conflicting key metadata; confirm or pair manually."
             else:
                 candidates=[]
+                a_prepared=prepare_pair(p)
                 for q in questions.values():
                     if cancelled(): return
-                    ev=pair_evidence(p,q)
+                    ev=pair_evidence(p,q,a_prepared,prepared[q["id"]],question_cache)
                     if ev: candidates.append((ev[0],ev[1],ev[2],q["id"]))
                 candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
                 if not candidates:
@@ -353,6 +359,7 @@ class Catalog:
         if "Multiple possible years" in notes: return "Conflicting years"
         if p["year"] in ("",UNKNOWN): return "Missing year"
         if p["subject"] in ("",UNKNOWN): return "Missing subject"
+        if "Verify course code:" in notes: return "Conflicting course code"
         if "Verify subject:" in notes or "equally plausible" in notes: return "Unclear subject"
         trusted=any(signal in notes for signal in ("Subject from labeled field.","Subject from matching profile.","Inferred subject:"))
         if p["confidence"]<65 and not trusted: return "Limited evidence"
