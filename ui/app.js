@@ -121,7 +121,11 @@ on('checkResults',()=>library(state.last.review?'review':'library'));
 const stages=['finding','reading','pairing','copying'];
 const headlines=['Finding PDFs…','Reading papers…','Matching answer keys…','Saving sorted copies…'];
 const notes=['Looking through your folders and subfolders.','Checking subjects, semesters and exam dates.','Comparing filenames, course codes and exam sessions.','Checking each copy against its original.'];
-const duration=sec=>Math.floor(sec/60)+'m '+pad(Math.floor(sec%60))+'s';
+function duration(sec){
+  sec=Math.max(0,Math.round(sec));
+  if(sec>=3600)return Math.floor(sec/3600)+'h '+pad(Math.floor(sec/60)%60)+'m';
+  return Math.floor(sec/60)+'m '+pad(sec%60)+'s';
+}
 function progress(){
   const idx=stages.indexOf(state.stage);
   txt('stage',headlines[idx]);txt('stageNote',notes[idx]);txt('percent',state.percent+'%');
@@ -129,13 +133,21 @@ function progress(){
   if(idx===0)$('meter').removeAttribute('value');else $('meter').value=state.percent;
   txt('remaining',state.total?num(state.done)+' / '+num(state.total)+' PDFs · '+num(state.total-state.done)+' remaining':'Counting files…');
   let time=duration(state.elapsed)+' elapsed';
-  if(state.percent>1&&state.percent<100&&state.elapsed>2)time+=' · about '+duration(state.elapsed*(100-state.percent)/state.percent)+' left';
+  // The bar covers several stages. Estimate this stage from its own throughput.
+  if((idx===1||idx===3)&&state.done>=5&&state.done<state.total&&state.stageSeconds>2){
+    time+=' · about '+duration(state.stageSeconds*(state.total-state.done)/state.done)+' left '+(idx===1?'to read':'to save');
+  }
+  const info=[];
+  if(idx===1&&state.backend)info.push(state.backend);
+  if(state.cached)info.push(num(state.cached)+' OCR results reused');
+  if(state.gpuWarning)info.push(state.gpuWarning);
+  txt('scanInfo',info.join(' · '));show('scanInfo',!!info.length);
   txt('time',time);
   all('#milestones span').forEach((v,i)=>v.className=i<idx?'past':i===idx?'current':'');
 }
 function finished(){
   if(state.stage==='error'){home();notify(state.detail);return}
-  if(state.stage==='cancelled'&&!state.copied&&!state.existing&&!state.failed){home();notify('Stopped. No new copies saved.');return}
+  if(state.stage==='cancelled'&&!state.copied&&!state.existing&&!state.failed){home();notify('Stopped. Completed OCR results are saved for the next run.');return}
   const r=state.last;
   switchView('done');
   const partial=r.cancelled||r.failed||r.warningCount;
@@ -146,8 +158,10 @@ function finished(){
   for(const [key,label] of [['copied','New copies'],['existing','Already saved'],['paired','Keys paired'],['review','To review']]){
     const cell=el('div','',label);cell.prepend(el('b','',num(r[key])));$('metrics').append(cell);
   }
+  if(r.cached) $('outcome').textContent+=' Reused '+num(r.cached)+' OCR results.';
   txt('savedPath',r.output);
   const messages=[];
+  if(r.gpuWarning)messages.push(r.gpuWarning);
   if(r.failed)messages.push(num(r.failed)+' failed. Check Review for details.');
   if(r.warningCount)messages.push(num(r.warningCount)+' folder warnings. '+r.warnings[0]);
   if(r.other)messages.push(num(r.other)+' supporting documents in Other PDFs.');
@@ -167,7 +181,11 @@ async function poll(initial=false){
       drawSources();
       $('ocr').checked=state.settings.ocr&&state.hasOCR;
       $('ocr').disabled=!state.hasOCR;
-      txt('ocrHelp',state.hasOCR?'Tesseract is available. Only unclear, image-only first pages need OCR. Changes apply on your next run.':'Tesseract was not found. Names and digital text still work. Install Tesseract with English and restart to read scans.');
+      $('gpu').checked=(state.settings.gpu!==false||!state.hasCPU)&&!!state.hasGPU;
+      $('gpu').disabled=!state.hasGPU||!state.hasCPU||!$('ocr').checked;
+      $('ocr').onchange=()=>{$('gpu').disabled=!state.hasGPU||!state.hasCPU||!$('ocr').checked};
+      txt('ocrHelp',state.hasOCR?'Only unclear first pages need OCR. Changes apply on the next run.':'No OCR engine detected. Digital text and filenames still work. Install Tesseract for CPU recognition.');
+      txt('gpuHelp',state.hasGPU?(state.hasCPU?'GPU setup passed. Tesseract will take over if GPU recognition fails.':'GPU setup passed. Install Tesseract for CPU fallback.'):'For NVIDIA acceleration on Windows, run setup_gpu.bat once and restart zPYQ.');
     }
     if(initial||wasBusy!==busy)updateHistory();
     if(busy){if(view!=='progress')switchView('progress');progress()}
@@ -181,7 +199,7 @@ on('start',async()=>{
   if(!output)return $('browse').click();
   $('start').disabled=true;clearTimeout(timer);
   try{
-    state=await api('start',{sources,output,ocr:$('ocr').checked});
+    state=await api('start',{sources,output,ocr:$('ocr').checked,gpu:!state.hasGPU||$('gpu').checked});
     busy=true;$('cancel').disabled=false;txt('cancel','Stop');switchView('progress');
     if(state.running)progress();
   }finally{$('start').disabled=false;await poll()}

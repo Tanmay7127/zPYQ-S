@@ -75,6 +75,7 @@
       <div class="row"><span id="detail"></span><strong id="percent"></strong></div>
       <progress id="meter" max="100"></progress>
       <div class="row muted"><span id="remaining"></span><span id="time"></span></div>
+      <p class="muted" id="scanInfo" role="status" hidden></p>
       <div id="milestones"><span>Find files</span><span>Read PDFs</span><span>Match keys</span><span>Save copies</span></div>
       <div class="row footer"><span class="safe"><i data-icon="shield"></i>Originals stay in place</span><button class="small" id="cancel">Stop</button></div>
     </div>
@@ -116,6 +117,9 @@
   <div class="row"><h2>Settings</h2><button class="icon" data-close aria-label="Close"><i data-icon="close"></i></button></div>
   <label class="choice"><input id="ocr" type="checkbox"><strong>Read unclear scans with OCR</strong></label>
   <p class="muted" id="ocrHelp"></p>
+  <label class="choice"><input id="gpu" type="checkbox"><strong>Use NVIDIA GPU for OCR</strong></label>
+  <p class="muted" id="gpuHelp"></p>
+  <p class="muted">Recognized text is cached locally to speed up repeat scans.</p>
   <hr><strong>Where your files go</strong>
   <p class="muted">zPYQ creates local copies. If the same PDF is already in its sorted location, it’s skipped. Different papers with the same name get separate numbers.</p>
   <p class="muted">The Library shows your latest run. Earlier copies stay in their destination folders.</p>

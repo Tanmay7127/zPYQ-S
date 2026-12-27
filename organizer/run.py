@@ -9,10 +9,11 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 
-from .files import validate, discover, read_paper, store_copy, digest, engine, linked
+from .files import validate, discover, read_ahead, read_paper, store_copy, digest, engine, linked
 from .identify import Paper, pair
+from .acceleration import Reader, available
 
 
 def load(path, default):
@@ -70,26 +71,32 @@ class Workspace:
         self.fixes = load(self.home/'corrections.json',{})
         self.state = {'running':False,'stage':'idle'}
         self.started = 0
+        self.phase_started = 0
 
     def report(self,**changes):
         with self.lock:
+            if 'stage' in changes and changes['stage']!=self.state['stage']:
+                self.phase_started = time.monotonic()
             self.state.update(changes)
 
     def snapshot(self):
         with self.lock:
-            return dict(self.state,elapsed=round(time.monotonic()-self.started,1) if self.state['running'] else self.state.get('elapsed',0),
-                        settings=self.settings,hasOCR=bool(self.ocr),last={k:v for k,v in self.previous.items() if k!='rows'})
+            gpu_ready = available()
+            return dict(self.state,stageSeconds=round(time.monotonic()-self.phase_started,1) if self.state['running'] else 0,
+                        elapsed=round(time.monotonic()-self.started,1) if self.state['running'] else self.state.get('elapsed',0),
+                        settings=self.settings,hasCPU=bool(self.ocr),hasOCR=bool(self.ocr) or gpu_ready,
+                        hasGPU=gpu_ready,last={k:v for k,v in self.previous.items() if k!='rows'})
 
     def start(self,options):
         with self.lock:
             if self.state['running']:
                 raise ValueError('Sorting is already running.')
             roots,root = validate(options['sources'],options['output'])
-            prefs = dict(sources=list(map(str,roots)),output=str(root),ocr=bool(options.get('ocr',True)))
+            prefs = dict(sources=list(map(str,roots)),output=str(root),ocr=bool(options.get('ocr',True)),gpu=bool(options.get('gpu',True)))
             save(self.home/'preferences.json',prefs)
             self.settings = prefs
             self.cancel.clear()
-            self.started = time.monotonic()
+            self.phase_started = self.started = time.monotonic()
             self.state = dict(running=True,stage='finding',detail='Looking for PDFs',total=0,done=0,percent=0)
             worker = threading.Thread(target=self._worker,args=(roots,root),daemon=False)
             worker.start()
@@ -119,17 +126,20 @@ class Workspace:
             raise ValueError('The destination changed. Choose it again.')
         total = len(paths)
         items = []
-        ocr = self.ocr if self.settings['ocr'] else ''
-        self.report(stage='reading',total=total)
-        for i,path in enumerate(paths):
-            if self.cancel.is_set():
-                return None
-            self.report(detail=path.name,done=i,percent=int(i/total*60))
-            p = read_paper(path,ocr,self.report)
-            correction = self.fixes.get(paper_id(p),{})
-            if not p.problem and 'subject' in correction:
-                p = fix(p,correction)
-            items.append(p)
+        gpu = self.settings['gpu'] and available()
+        enabled = self.settings['ocr'] and (gpu or self.ocr)
+        reader = Reader(self.home,self.ocr,gpu,self.report,self.cancel) if enabled else nullcontext('')
+        self.report(stage='reading',total=total,cached=0,backend='OCR on demand' if enabled else 'OCR off')
+        with reader as ocr:
+            for i,(path,prefetched) in enumerate(read_ahead(paths,self.cancel)):
+                if self.cancel.is_set():
+                    return None
+                self.report(detail=path.name,done=i,percent=int(i/total*60))
+                p = read_paper(path,ocr,self.report,prefetched)
+                correction = self.fixes.get(paper_id(p),{})
+                if not p.problem and 'subject' in correction:
+                    p = fix(p,correction)
+                items.append(p)
         if self.cancel.is_set():
             return None
         self.report(stage='pairing',detail='Checking subjects, dates and answer keys',done=total,percent=60)
@@ -172,6 +182,7 @@ class Workspace:
         if not rows:
             return None
         result = dict(total=total,output=str(root),rows=rows,finished=datetime.now().isoformat(timespec='seconds'),
+                      cached=self.state.get('cached',0),gpuWarning=self.state.get('gpuWarning',''),
                       cancelled=len(rows)<total,warnings=warnings[:30],warningCount=len(warnings))
         return self._summarize(result)
 

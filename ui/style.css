@@ -193,3 +193,5 @@ hr{border:0;border-top:1px solid var(--line);margin-bottom:16px}
   .footer,.recent{flex-wrap:wrap}
   .example{padding:20px}
 }
+
+#scanInfo{margin-top:14px;color:#504290;overflow-wrap:anywhere}

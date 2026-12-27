@@ -9,9 +9,11 @@ import shutil
 import stat
 import subprocess
 from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
 
 import pymupdf
 from .identify import identify, Paper
+from .acceleration import tesseract
 
 
 def windows_exact(path):
@@ -123,12 +125,31 @@ def engine():
     return ''
 
 
-def read_paper(path, ocr, report):
+def fingerprint_file(path):
+    source = native(path)
+    before = source.stat()
+    if linked(source) or not stat.S_ISREG(before.st_mode):
+        raise ValueError('Source unavailable')
+    return before,digest(path)
+
+
+def read_ahead(paths, cancel):
+    """Hash the next file during OCR. All PDF rendering stays on one thread."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = None
+        for i,path in enumerate(paths):
+            if cancel.is_set():
+                return
+            current = pending
+            pending = pool.submit(fingerprint_file,paths[i+1]) if i+1<len(paths) else None
+            yield path,current
+
+
+def read_paper(path, ocr, report, prefetched=None):
     """Use the first page for headers. Render only sparse, unresolved scans."""
     try:
         source = native(path)
-        before = source.stat()
-        fingerprint = digest(path)
+        before,fingerprint = prefetched.result() if prefetched else fingerprint_file(path)
         # For unusual Windows paths, let Python open the exact file. Passing
         # a filename to the PDF library could lose its trailing spaces.
         special = os.name=='nt' and (len(str(path))>=248 or any(
@@ -144,11 +165,10 @@ def read_paper(path, ocr, report):
                 report(detail='Reading scan · '+path.name)
                 try:
                     ratio = min(2.5,2400/max(1,first.rect.width,first.rect.height))
-                    picture = first.get_pixmap(matrix=pymupdf.Matrix(ratio,ratio),colorspace=pymupdf.csGRAY)
-                    run = subprocess.run([ocr,'stdin','stdout','-l','eng'], input=picture.tobytes('png'),
-                                         capture_output=True,timeout=45,check=True,
-                                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-                    meta = identify(path,run.stdout.decode('utf-8','replace'))
+                    def render():
+                        return first.get_pixmap(matrix=pymupdf.Matrix(ratio,ratio),colorspace=pymupdf.csGRAY)
+                    header = ocr(fingerprint,render) if callable(ocr) else tesseract(ocr,render())
+                    meta = identify(path,header)
                 except (OSError,subprocess.SubprocessError,RuntimeError,ValueError):
                     meta.reason = meta.reason or 'OCR unavailable'
         after = source.stat()
