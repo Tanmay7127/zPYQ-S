@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>zPYQ · Paper organizer</title>
+  <link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <button id="brand" aria-label="zPYQ home"><span class="mark"><i></i><i></i><i></i></span>zPYQ</button>
+    <nav aria-label="Views">
+      <button data-tab="home" class="active"><i data-icon="layers"></i>Organize</button>
+      <button data-tab="library"><i data-icon="books"></i>Library</button>
+      <button data-tab="review"><i data-icon="flag"></i>Review<span id="reviewCount" hidden></span></button>
+    </nav>
+    <div class="tools"><span class="offline"><i data-icon="shield"></i>Local only</span>
+    <button class="icon" id="options" title="Settings" aria-label="Settings"><i data-icon="gear"></i></button></div>
+  </div>
+</header>
+<main>
+  <section id="home">
+    <h1>Organize your papers</h1>
+    <p class="lead">Sort PDFs by semester and subject, with answer keys next to their question papers.</p>
+    <div class="workspace">
+      <section class="card form">
+        <div class="row"><h2>Source folders</h2><button id="paste" class="link"><i data-icon="clipboard"></i>Paste path</button></div>
+        <div id="folders"></div>
+        <button id="pick">
+          <span class="pickIcon"><i data-icon="folderPlus"></i></span>
+          <strong id="pickText">Choose a folder</strong><span class="sub">Subfolders are included</span>
+        </button>
+        <label for="destination" class="label">Save copies to</label>
+        <div class="path"><i data-icon="folder"></i><input id="destination" placeholder="Suggested when you choose a folder" autocomplete="off" spellcheck="false"><button id="browse" class="small">Browse</button></div>
+        <button class="primary" id="start">Organize PDFs<i data-icon="arrow"></i></button>
+        <div class="safe"><i data-icon="shield"></i>Your original files stay where they are.</div>
+      </section>
+      <aside class="card preview">
+        <div class="art" aria-hidden="true">
+          <div class="orbit"></div>
+          <div class="folderArt">
+            <div class="back"></div>
+            <div class="page sheet2"></div>
+            <div class="page sheet1"><b></b><em></em><em></em><em></em></div>
+            <div class="front"><span></span><span></span></div>
+            <div class="check"><i data-icon="check"></i></div>
+          </div>
+          <div class="spark s1"></div><div class="spark s2"></div><div class="spark s3"></div>
+        </div>
+        <div class="example">
+          <h2>Example output</h2>
+          <div class="file"><i class="directory"></i>Semester 03</div>
+          <div class="tree">
+            <div class="file"><i class="directory"></i>Physics</div>
+            <div class="tree">
+              <div class="file leaf"><i data-icon="paper"></i>2025 Dec - Physics - 1 Paper.pdf</div>
+              <div class="file leaf key"><i data-icon="key"></i>2025 Dec - Physics - 2 Answer key.pdf</div>
+            </div>
+          </div>
+          <p class="muted">Unclear PDFs go into a separate <strong>Needs review</strong> folder.</p>
+        </div>
+      </aside>
+    </div>
+    <div id="recent" class="card recent" hidden>
+      <div class="square"><i data-icon="clock"></i></div>
+      <div class="grow"><strong id="recentName"></strong><div class="muted" id="recentDetail"></div></div>
+      <button class="small" data-open><i data-icon="external"></i>Open folder</button>
+      <button class="link" id="see">View library<i data-icon="right"></i></button>
+    </div>
+  </section>
+  <section id="progress" class="narrow" hidden>
+    <h1 id="stage">Finding PDFs…</h1><p class="lead" id="stageNote"></p>
+    <div class="card processing">
+      <div class="row"><span id="detail"></span><strong id="percent"></strong></div>
+      <progress id="meter" max="100"></progress>
+      <div class="row muted"><span id="remaining"></span><span id="time"></span></div>
+      <div id="milestones"><span>Find files</span><span>Read PDFs</span><span>Match keys</span><span>Save copies</span></div>
+      <div class="row footer"><span class="safe"><i data-icon="shield"></i>Originals stay in place</span><button class="small" id="cancel">Stop</button></div>
+    </div>
+  </section>
+  <section id="done" class="narrow" hidden>
+    <div class="card summary">
+      <div class="seal"><i data-icon="check"></i></div>
+      <h1 id="finished"></h1><p class="lead" id="outcome"></p>
+      <div class="metrics" id="metrics"></div>
+      <div class="saved"><i data-icon="folder"></i><span id="savedPath"></span></div>
+      <div id="alerts"></div>
+      <div class="buttons">
+        <button class="primary" data-open>Open sorted folder<i data-icon="external"></i></button>
+        <button class="small" id="checkResults">View library</button>
+      </div>
+      <button class="link" id="again"><i data-icon="plus"></i>Organize more papers</button>
+    </div>
+  </section>
+  <section id="results" hidden>
+    <div class="row wrap"><h1 id="tableTitle"></h1><div class="buttons" id="tableActions">
+      <button id="csv" class="small"><i data-icon="download"></i>Export CSV</button>
+      <button class="small" data-open>Open folder<i data-icon="external"></i></button>
+    </div></div>
+    <p id="resultText" class="lead"></p>
+    <div class="card" id="tableBox">
+      <div class="filters">
+        <label class="search"><i data-icon="search"></i><input type="search" placeholder="Search by subject, date or filename" id="search" aria-label="Search PDFs"></label>
+        <select id="semester" aria-label="Filter by semester"></select>
+        <select id="type" aria-label="Filter by type"></select>
+      </div>
+      <div id="list"></div>
+      <div class="row pages"><span id="count"></span><div class="buttons"><button class="small" id="prev">Previous</button><button class="small" id="next">Next</button></div></div>
+    </div>
+    <div class="card empty" id="empty" hidden><div class="square"><i data-icon="books"></i></div><h2 id="noFiles"></h2><button class="primary" id="backHome">Organize papers<i data-icon="arrow"></i></button></div>
+  </section>
+</main>
+
+<dialog id="settings">
+  <div class="row"><h2>Settings</h2><button class="icon" data-close aria-label="Close"><i data-icon="close"></i></button></div>
+  <label class="choice"><input id="ocr" type="checkbox"><strong>Read unclear scans with OCR</strong></label>
+  <p class="muted" id="ocrHelp"></p>
+  <hr><strong>Where your files go</strong>
+  <p class="muted">zPYQ creates local copies. If the same PDF is already in its sorted location, it’s skipped. Different papers with the same name get separate numbers.</p>
+  <p class="muted">The Library shows your latest run. Earlier copies stay in their destination folders.</p>
+  <button class="primary" id="saveSettings">Done</button>
+</dialog>
+<dialog id="manual">
+  <div class="row"><h2>Add a folder</h2><button class="icon" data-close aria-label="Close"><i data-icon="close"></i></button></div>
+  <form id="pathForm"><label for="source" class="label">Full folder path</label><input id="source" placeholder="D:\College\Papers" required>
+  <button class="primary">Add folder</button></form>
+</dialog>
+<dialog id="fix">
+  <div class="row"><h2>Review PDF</h2><button class="icon" data-close aria-label="Close"><i data-icon="close"></i></button></div>
+  <p id="why"></p><p id="filename" class="muted"></p><button class="small" id="inspect">Open original<i data-icon="external"></i></button>
+  <form id="edit"><label class="label" for="role">File as</label>
+    <select id="role"><option value="paper">Question paper</option><option value="key">Answer key</option></select>
+    <div id="metadata">
+      <label class="label" for="subject">Subject</label><input id="subject" maxlength="100">
+      <div class="pair"><label>Semester<select id="sem"></select></label><label>Year<input id="year" type="number" min="1900" max="2099"></label></div>
+    </div>
+    <div id="linking" hidden><label class="label" for="filterPaper">Matching paper</label>
+      <input id="filterPaper" placeholder="Search subject or filename"><select id="match" aria-label="Select the paper" size="5"></select>
+      <button type="button" class="link" id="previewMatch">Open selected paper<i data-icon="external"></i></button>
+    </div>
+    <p class="muted">Saves an organized copy and remembers this choice. The review copy is kept.</p>
+    <button class="primary">Save to library</button>
+  </form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>
