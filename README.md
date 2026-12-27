@@ -13,9 +13,11 @@ You need Python 3.10 or newer. The standard Windows Python installer includes Tc
 
 ## Optional GPU acceleration on Windows
 
-1. Close zPYQ and double-click **setup_gpu.bat**. This one-time setup needs internet access, several GB of disk space, a compatible NVIDIA driver and a supported 64-bit Python installation (3.11 or 3.12 recommended). It creates a separate `.gpu` environment, installs the CUDA 12.6 build of PaddlePaddle 3.2.2 and PaddleOCR, downloads the mobile models and runs a recognition test. Only a successful test enables the GPU option.
+1. Close zPYQ and double-click **setup_gpu.bat**. Allow several GB of disk space and internet access. You'll need Windows x64, Python 3.10+ to start setup and a compatible NVIDIA driver. Setup checks the existing `.gpu` environment and looks for standard 64-bit CPython 3.12, 3.11 or 3.10. If needed, it uses uv to download a private Python 3.12 under `.gpu-tools`. Leave this folder in place. Your default Python and the app's `.venv` stay unchanged. Setup installs PaddlePaddle 3.2.2 for CUDA 12.6 and PaddleOCR, downloads the mobile models and runs a recognition test.
 2. After **GPU test passed**, double-click **run.bat**. In **Settings**, enable **Read unclear scans with OCR** and **Use NVIDIA GPU for OCR**. GPU acceleration is selected automatically after successful setup if OCR is enabled.
 3. Start sorting. The reading screen shows **GPU · PaddleOCR** after successful recognition. A digital PDF or cache hit may require no GPU work. If the GPU worker fails, the app uses Tesseract when installed and displays a warning. Check `%LOCALAPPDATA%\zPYQ\gpu.log` for runtime failures.
+
+**If an older setup reported “No matching distribution found”**, run the updated setup again. It backs up an incompatible virtual environment as `.gpu-backup-…` and tries the [official Windows package](https://www.paddlepaddle.org.cn/packages/stable/cu126/paddlepaddle-gpu/) directly if the package index fails. If both attempts fail, check the last pip error above the summary. If the private Python download fails, install standard 64-bit Python 3.12 with the Windows launcher and retry.
 
 One worker reuses the PP-OCRv5 mobile detector and recognizer with a recognition batch size of four. This is a conservative setting for a 6 GB laptop GPU, not a hard memory cap. The GPU accelerates OCR only. A background thread hashes the next PDF while the current file is processed.
 
